@@ -1,8 +1,3 @@
-/**
- * FAKE_POD_NANO 桌面主页（2x2 宫格大触控卡片）声明
- * 依据 UI_DESIGN_SPEC.md：正在播放 / 音乐目录 / USB DAC / 系统设置
- */
-
 #pragma once
 
 #include "lvgl.h"

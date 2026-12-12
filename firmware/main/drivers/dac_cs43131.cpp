@@ -8,7 +8,7 @@
  *
  * 两条使用路径：
  *   cs43131_init()           开机一次性：硬件复位 + 探测地址 + 校验 DevId（不开耳放）
- *   cs43131_start_playback() 首次播放/切换采样率：晶振起振 → 32bit ASP → 耳放上电
+ *   cs43131_start_playback() 首次启动晶振、ASP 和耳放，切换采样率仅更新 ASP
  *
  * 关键约束（都是实测结论，改动前务必理解）：
  *   1. I2C 控制字节必须是 0x00（8 位访问、地址不自增），不是 0x01
@@ -67,6 +67,7 @@ static const char *TAG = "CS43131";
 #define REG_PCM_PATH_CTL_2      0x090004
 #define REG_CLASS_H_CONTROL     0x0B0000
 #define REG_INT_STATUS_1        0x0F0000
+#define REG_ASP_STATUS          0x0F0001
 #define REG_INT_MASK_1          0x0F0010
 
 /* PCM 通路软斜坡：静音/解除静音的唯一合法取值（见文件头约束 5） */
@@ -125,14 +126,13 @@ static esp_err_t read_reg(uint32_t addr, uint8_t *out)
 }
 
 /* ---------------------------------------------------------------
- * 采样率 → ASP_SPRATE（与原厂 FakePod Rate Profile 一致）
- * 注意：44.1k 与 48k 同为 2 是原厂档位定义，不是笔误。
+ * 采样率 → ASP_SPRATE
  * --------------------------------------------------------------- */
 static bool rate_to_sprate(uint32_t sr, uint8_t *out)
 {
     switch (sr) {
         case 32000:  *out = 0; return true;
-        case 44100:  *out = 2; return true;
+        case 44100:  *out = 1; return true;
         case 48000:  *out = 2; return true;
         case 88200:  *out = 3; return true;
         case 96000:  *out = 4; return true;
@@ -336,10 +336,35 @@ esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sampl
     esp_err_t ret = cs43131_init(i2c_bus);
     if (ret != ESP_OK) return ret;
 
-    ret = start_clock_and_asp(sample_rate);
-    if (ret != ESP_OK) return ret;
-
-    return power_up_headphone();
+    static bool powered = false;
+    static bool attempted = false;
+    uint8_t code = 0;
+    if (!rate_to_sprate(sample_rate, &code)) return ESP_ERR_NOT_SUPPORTED;
+    if (powered) {
+        ret = write_reg(REG_ASP_SAMPLE_RATE, code);
+    } else {
+        if (attempted && dac_hw_reset() != ESP_OK) return ESP_FAIL;
+        attempted = true;
+        ret = start_clock_and_asp(sample_rate);
+        if (ret == ESP_OK) ret = power_up_headphone();
+    }
+    uint8_t actual = 0;
+    if (ret == ESP_OK) ret = read_reg(REG_ASP_SAMPLE_RATE, &actual);
+    if (ret == ESP_OK && actual != code) {
+        ESP_LOGE(TAG, "ASP rate mismatch: 0x%02x != 0x%02x", actual, code);
+        ret = ESP_FAIL;
+    }
+    if (ret == ESP_OK && powered) {
+        uint8_t status = 0;
+        if (read_reg(REG_ASP_STATUS, &status) == ESP_OK && (status & 0xF8)) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            if (read_reg(REG_ASP_STATUS, &status) == ESP_OK && (status & 0xF8)) {
+                ESP_LOGW(TAG, "ASP clock status after rate change: 0x%02X", status);
+            }
+        }
+    }
+    powered = ret == ESP_OK;
+    return ret;
 }
 
 /* ---------------------------------------------------------------

@@ -26,10 +26,10 @@
 #include "ui_manager.h"
 #include "ui_theme.h"
 #include "audio_pipeline.h"
+#include "player_service.h"
 #include "imu_service.h"
 #include "ble_time_sync.h"
 #include "esp_log.h"
-
 #include <stdio.h>
 #include <stdint.h>
 
@@ -101,28 +101,28 @@ static lv_obj_t* note_line(lv_obj_t *card, const char *txt, int y)
     return l;
 }
 
-/** 档位药丸行：n 个等宽药丸，gap 6（6 档）/ 8（其余），注册带索引的回调 */
 static void build_pill_row(lv_obj_t *card, const char *const *names, int n,
                            lv_event_cb_t cb, lv_obj_t **out)
 {
-    const int gap = (n == 6) ? 6 : 8;
-    const int w = (CARD_W - CARD_PAD_X * 2 - (n - 1) * gap) / n;
+    const int width = CARD_W - 2 * CARD_PAD_X;
+    lv_obj_t *track = ui_surface_create(card, CARD_PAD_X, PILL_Y - 3, width, PILL_H + 6, 12);
+    lv_obj_set_style_bg_color(track, UI_COL_OPTION, 0);
+    lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(track, LV_OBJ_FLAG_CLICKABLE);
     for (int i = 0; i < n; i++) {
-        lv_obj_t *p = ui_option_pill_create(card, CARD_PAD_X + i * (w + gap), PILL_Y,
-                                            w, PILL_H, names[i], false, NULL);
+        int left = (width - 6) * i / n;
+        int right = (width - 6) * (i + 1) / n;
+        lv_obj_t *p = ui_option_pill_create(track, left + 3, 3, right - left, PILL_H,
+                                            names[i], false, NULL);
         lv_obj_add_event_cb(p, cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         out[i] = p;
     }
 }
 
-/** 档位选中态：先走皮肤 helper，再补 bg_opa。
- *  ui_option_pill_create 内部 strip_obj() 会清掉主题默认样式，导致 bg_opa = 0；
- *  只设 bg_color 时高亮档位会变成纯黑（黑字看不见）。这里统一补不透明度。 */
 static void pill_set(lv_obj_t *p, bool on)
 {
     if (!p) return;
     ui_option_pill_set_active(p, on);
-    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
 }
 
 /** 1px 分隔线（用设计令牌，不手写颜色） */
@@ -144,6 +144,9 @@ static void hairline(lv_obj_t *parent, int x, int y, int w)
 static void refresh_bright(void)
 {
     int cur = ui_get_backlight_pct();
+    static int previous = -1;
+    if (previous == cur) return;
+    previous = cur;
     for (int i = 0; i < 6; i++) {
         if (s_btn_bright[i]) pill_set(s_btn_bright[i], kBrightPct[i] == cur);
     }
@@ -157,6 +160,9 @@ static void refresh_bright(void)
 static void refresh_auto(void)
 {
     int cur = ui_get_auto_off_sec();
+    static int previous = -1;
+    if (previous == cur) return;
+    previous = cur;
     int hit = -1;
     for (int i = 0; i < 4; i++) {
         bool on = (kAutoOffSec[i] == cur);
@@ -177,6 +183,9 @@ static void refresh_auto(void)
 static void refresh_eq(void)
 {
     int cur = audio_pipeline_get_eq();
+    static int previous = -1;
+    if (previous == cur) return;
+    previous = cur;
     for (int i = 0; i < 5; i++) {
         if (s_btn_eq[i]) pill_set(s_btn_eq[i], i == cur);
     }
@@ -189,6 +198,10 @@ static void refresh_imu(void)
 {
     bool present = imu_service_present();
     bool on = present && imu_service_get_enabled();
+    static int previous = -1;
+    int state = present ? (int)on : 2;
+    if (previous == state) return;
+    previous = state;
     if (s_btn_imu[0]) pill_set(s_btn_imu[0], on);
     if (s_btn_imu[1]) pill_set(s_btn_imu[1], present && !on);
     if (s_val_imu) lv_label_set_text(s_val_imu, present ? (on ? "开" : "关") : "未检测");
@@ -227,14 +240,9 @@ static void eq_click_cb(lv_event_t *e)
     refresh_eq();
 }
 
-/** 测试音：验证 DAC/耳放通路（不经过 USB），沿用旧的 audio_pipeline 接口 */
-static void tone_click_cb(lv_event_t *e)
+static void music_click_cb(lv_event_t *)
 {
-    (void)e;
-    esp_err_t err = audio_pipeline_play_test_tone(1000, 800, 80);
-    if (err != ESP_OK) {
-        ESP_LOGW("SETTINGS", "测试音播放失败: %s", esp_err_to_name(err));
-    }
+    if (player_play(PLAYER_DEMO_PATH) == ESP_OK) ui_switch_view(UI_VIEW_PLAYER);
 }
 
 static void imu_click_cb(lv_event_t *e)
@@ -280,12 +288,8 @@ static void build_about_page(lv_obj_t *screen)
 
     lv_obj_t *col = ui_scroll_column_create(page, COL_X, COL_Y, COL_W, COL_H, COL_GAP);
 
-    /* 铭牌区：渐变底 + 强调色描边，大标题 + 软件设计 */
     lv_obj_t *name = ui_surface_create(col, 0, 0, CARD_W, 96, CARD_RADIUS);
-    lv_obj_set_style_bg_color(name, UI_COL_CARD_TOP, 0);
-    lv_obj_set_style_bg_grad_color(name, UI_COL_CARD_BOT, 0);
-    lv_obj_set_style_bg_grad_dir(name, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_border_color(name, UI_COL_ACCENT_LINE, 0);
+    lv_obj_set_style_bg_color(name, UI_COL_LIST_EDGE, 0);
 
     lv_obj_t *title = ui_label_create(name, "FAKE POD NANO", UI_FONT_LG, UI_COL_TEXT);
     lv_obj_set_width(title, CARD_W - 32);
@@ -368,24 +372,24 @@ lv_obj_t* ui_view_settings_create(void)
     /* ① 屏幕亮度（固定 6 档，点击即时生效） */
     {
         lv_obj_t *c = card_begin(col, 90);
-        s_val_bright = card_header(c, "屏幕亮度 (固定6档)");
+        s_val_bright = card_header(c, "屏幕亮度");
         static const char *names[6] = { "10%", "30%", "50%", "70%", "90%", "100%" };
         build_pill_row(c, names, 6, bright_click_cb, s_btn_bright);
     }
 
-    /* ② 均衡器（5 预设）+ 测试音 */
+    /* ② 均衡器（5 预设）+ 内置试听曲 */
     {
-        lv_obj_t *c = card_begin(col, 116);
+        lv_obj_t *c = card_begin(col, 130);
         s_val_eq = card_header(c, "均衡器");
         build_pill_row(c, kEqName, 5, eq_click_cb, s_btn_eq);
 
-        lv_obj_t *tone = ui_label_create(c, "测试音 1kHz", UI_FONT_CJK_S, UI_COL_TEXT3);
-        lv_obj_set_width(tone, 220);
-        lv_label_set_long_mode(tone, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(tone, LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_align(tone, LV_ALIGN_BOTTOM_RIGHT, -CARD_PAD_X, -10);
-        lv_obj_add_flag(tone, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(tone, tone_click_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *music = ui_option_pill_create(c, CARD_PAD_X, 87, CARD_W - 2 * CARD_PAD_X, PILL_H,
+                                               "播放 Night Line  0:16", false, music_click_cb);
+        lv_obj_set_style_bg_color(music, UI_COL_LIST_EDGE, 0);
+        lv_obj_set_style_bg_opa(music, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(music, 0), UI_COL_ACCENT, 0);
+        lv_obj_t *play = ui_label_create(music, LV_SYMBOL_PLAY, UI_FONT_SM, UI_COL_ACCENT);
+        lv_obj_align(play, LV_ALIGN_LEFT_MID, 14, 0);
     }
 
     /* ③ 自动息屏时间（4 档） */

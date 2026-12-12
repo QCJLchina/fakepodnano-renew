@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define PLAYER_DEMO_PATH "builtin:/Night Line - FakePod.mp3"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

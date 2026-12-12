@@ -30,6 +30,7 @@ set(MAIN_SRCS
          "ui/ui_view_settings.cpp"
          "ui/ui_view_usbmode.cpp"
          "ui/ui_theme.cpp"
+         "ui/ui_view_artwork.cpp"
          "ui/ui_icons.c"
          "ui/fonts/ui_font_cjk_16.c"
          "ui/fonts/ui_font_cjk_20.c"
@@ -42,6 +43,7 @@ endif()
 
 idf_component_register(
     SRCS ${MAIN_SRCS}
+    EMBED_FILES "audio/NightLine.mp3"
     INCLUDE_DIRS "."
                  "board"
                  "drivers"

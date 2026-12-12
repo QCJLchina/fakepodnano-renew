@@ -20,16 +20,21 @@ static bool s_uac_held = false;
 static bool s_started = false;
 static volatile uint64_t s_rx_bytes = 0;
 
-static void uac_apply_rate(uint32_t sample_rate)
+static esp_err_t uac_apply_rate(uint32_t sample_rate)
 {
     audio_format_t fmt = {
         .sample_rate = sample_rate,
         .bits_per_sample = CONFIG_UAC_BIT_RESOLUTION,
         .channels = CONFIG_UAC_SPEAKER_CHANNEL_NUM,
     };
-    if (audio_pipeline_reconfig(&fmt) != ESP_OK) {
-        ESP_LOGW(TAG, "重配 I2S/DAC 失败: %lu Hz / %d bit", (unsigned long)sample_rate, CONFIG_UAC_BIT_RESOLUTION);
+    esp_err_t result = audio_pipeline_reconfig(&fmt);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "UAC setup failed at %lu Hz", (unsigned long)sample_rate);
+        audio_pipeline_release(AUDIO_OWNER_UAC);
+        s_uac_held = false;
+        s_uac_streaming = false;
     }
+    return result;
 }
 
 /* ---------------------------------------------------------------
@@ -46,13 +51,14 @@ static esp_err_t uac_spk_output_cb(uint8_t *buf, size_t len, void *cb_ctx)
             return ESP_ERR_INVALID_STATE;
         }
         s_uac_held = true;
-        uac_apply_rate(s_uac_current_sample_rate);
+        esp_err_t setup = uac_apply_rate(s_uac_current_sample_rate);
+        if (setup != ESP_OK) return setup;
     }
 
-    s_uac_streaming = true;
-    s_rx_bytes += len;
     size_t bytes_written = 0;
     esp_err_t wr = audio_pipeline_write(buf, len, &bytes_written, 20);
+    s_uac_streaming = wr == ESP_OK;
+    s_rx_bytes += bytes_written;
     static bool s_logged_first = false;
     if (!s_logged_first) {
         s_logged_first = true;
@@ -71,13 +77,13 @@ static void uac_spk_set_volume_cb(uint32_t volume_raw, void *cb_ctx)
     /* UAC 协议中 volume 范围通常为 0..100 或 dB 表达，这里做 0..100 线性映射 */
     uint8_t vol_percent = (uint8_t)(volume_raw > 100 ? 100 : volume_raw);
     ESP_LOGI(TAG, "电脑下发音量控制: %d%%", vol_percent);
-    audio_pipeline_set_volume(vol_percent);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(audio_pipeline_set_usb_volume(vol_percent));
 }
 
 static void uac_spk_set_mute_cb(uint32_t mute, void *cb_ctx)
 {
     ESP_LOGI(TAG, "电脑下发静音控制: %s", mute ? "静音" : "取消静音");
-    audio_pipeline_set_mute(mute != 0);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(audio_pipeline_set_usb_mute(mute != 0));
 }
 
 /* ---------------------------------------------------------------
@@ -132,10 +138,6 @@ esp_err_t usb_uac_service_start(void)
 
     ESP_LOGI(TAG, "USB UAC 声卡已就绪：44.1/48/88.2/96 kHz，%d-bit 立体声", CONFIG_UAC_BIT_RESOLUTION);
 
-    /* 启动即给一个可闻的默认硬件音量并解除静音，避免完全依赖电脑下发 */
-    audio_pipeline_set_volume(80);
-    audio_pipeline_set_mute(false);
-    ESP_LOGI(TAG, "默认硬件音量已设置为 80%% 并解除静音");
     s_started = true;
     return ESP_OK;
 }

@@ -12,11 +12,6 @@
  *   信息卡   y=392  高 40  HOST / FORMAT 两栏（屏幕 406..446，设计 406.5..445.5）
  *   手势条   挂在 screen 上（页面有 14px 下内边距，挂 page 会比设计稿高 14px）
  *
- * 颜色一律取 ui_theme.h 的令牌；唯一例外是设计稿
- * `radial-gradient(circle at center top, #141824 0%, #000 70%)` 的顶部底色，
- * 令牌里没有这一档，按任务约定只作为本页背景渐变常量 UAC_COL_BG_TOP 声明。
- * LVGL 8 没有径向渐变，用「垂直渐变 + 70% 处收黑」（bg_grad_stop=180）近似。
- *
  * 数据来源（保持原有契约，不新增任何 USB 启动副作用）：
  *   usb_uac_service_is_started()     声卡模式是否已启动
  *   usb_uac_get_current_sample_rate() 真实采样率 -> 大数字 + kHz
@@ -72,8 +67,6 @@
 #define UAC_FOOTER_VAL_W  160   /* 左栏值宽，够放 Windows PC (ASIO/WASAPI) */
 #define UAC_FOOTER_FMT_W  110   /* 右栏值宽，够放 32-bit Float/PCM */
 
-/* 设计稿背景渐变顶部色（本页唯一允许手写的十六进制，仅用于渐变近似） */
-#define UAC_COL_BG_TOP    lv_color_hex(0x141824)
 
 /* ------------------------------------------------------------------
  * 状态
@@ -147,11 +140,7 @@ lv_obj_t* ui_view_uac_create(void)
     s_screen = ui_screen_create();
     lv_obj_t *page = ui_page_create(s_screen);
 
-    /* 背景：#141824 -> #000 垂直渐变，70% 处收黑（近似设计的径向渐变） */
-    lv_obj_set_style_bg_color(page, UAC_COL_BG_TOP, 0);
-    lv_obj_set_style_bg_grad_color(page, UI_COL_BG, 0);
-    lv_obj_set_style_bg_grad_dir(page, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_grad_stop(page, 180, 0);
+    ui_surface_create(page, 0, 52, UAC_CONTENT_W, 320, UI_CARD_RADIUS);
 
     /* ---------------- 顶部 header ---------------- */
     lv_obj_t *header = uac_box(page, 0, UAC_HEADER_Y, UAC_CONTENT_W, UAC_HEADER_H);
@@ -172,12 +161,12 @@ lv_obj_t* ui_view_uac_create(void)
 
     /* 中：绿色 USB DAC 徽标 */
     lv_obj_t *badge = ui_badge_create(header, 0, 0, "USB DAC 384k/32bit",
-                                      UI_COL_GREEN, UI_COL_GREEN_SOFT, UI_COL_GREEN_LINE,
+                                      UI_COL_ACCENT, UI_COL_ACCENT_SOFT, UI_COL_ACCENT_LINE,
                                       UAC_BADGE_H, NULL);
     lv_obj_align(badge, LV_ALIGN_TOP_MID, 0, (UAC_HEADER_H - UAC_BADGE_H) / 2);
 
     /* 右：CS43131（青色） */
-    lv_obj_t *dac = ui_label_create(header, "CS43131", UI_FONT_SM, UI_COL_CYAN);
+    lv_obj_t *dac = ui_label_create(header, "CS43131", UI_FONT_SM, UI_COL_ACCENT);
     lv_obj_align(dac, LV_ALIGN_RIGHT_MID, 0, 0);
 
     /* ---------------- 采样率大数字 ---------------- */
@@ -193,7 +182,7 @@ lv_obj_t* ui_view_uac_create(void)
 
     /* 单位：中文档位只有 20 号，基线对齐 = 底部对齐后上提 5px
      * （48 号基线距底 9px，20 号距底 4px，5 = 9 - 4） */
-    s_lbl_unit = ui_label_create(rate, "kHz", UI_FONT_MD, UI_COL_CYAN);
+    s_lbl_unit = ui_label_create(rate, "kHz", UI_FONT_MD, UI_COL_ACCENT);
     lv_obj_set_style_translate_y(s_lbl_unit, -(9 - 4), 0);
 
     /* ---------------- 格式副标题 ---------------- */
@@ -217,9 +206,8 @@ lv_obj_t* ui_view_uac_create(void)
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(bar, UAC_VIS_BAR_W, UAC_BAR_MIN);
         lv_obj_set_style_radius(bar, UAC_VIS_BAR_R, 0);
-        lv_obj_set_style_bg_color(bar, UI_COL_CYAN_DEEP, 0);  /* 顶部偏蓝 */
-        lv_obj_set_style_bg_grad_color(bar, UI_COL_CYAN, 0);  /* 底部青 */
-        lv_obj_set_style_bg_grad_dir(bar, LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_mix(UI_COL_TEXT, UI_COL_ACCENT,
+                                                    i * 255 / (UAC_VIS_COUNT - 1)), 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_40, 0);           /* 静默时压暗 */
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_set_style_pad_all(bar, 0, 0);
@@ -340,7 +328,7 @@ void ui_view_uac_update(void)
             lv_obj_set_style_bg_opa(s_bar[i], opa, 0);
         }
         lv_obj_set_style_text_color(s_lbl_unit,
-                                    active ? UI_COL_CYAN : UI_COL_TEXT2, 0);
+                                    active ? UI_COL_ACCENT : UI_COL_TEXT2, 0);
     }
 
     uac_bars_step(active, vol);

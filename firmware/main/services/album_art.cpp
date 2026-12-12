@@ -13,10 +13,15 @@
 #include "esp_heap_caps.h"
 #include "tjpgd.h"
 
+#define LODEPNG_NO_COMPILE_CPP
+extern "C" {
+#include "src/extra/libs/png/lodepng.h"
+}
+
 static const char *TAG = "ART";
 
-static uint8_t *s_jpeg = NULL;          /* 从文件里提取出的 JPEG 数据 */
-static size_t s_jpeg_len = 0;
+static uint8_t *s_encoded = NULL;
+static size_t s_encoded_len = 0;
 static lv_color_t *s_pixels = NULL;     /* 解码后的像素（PSRAM） */
 static lv_img_dsc_t s_dsc;              /* 返回给 LVGL 的描述符 */
 static char s_path[256] = {0};
@@ -25,15 +30,15 @@ static bool s_valid = false;
 /* ---------------------------------------------------------------
  * 缓冲管理
  * --------------------------------------------------------------- */
-static void free_jpeg(void)
+static void free_encoded(void)
 {
-    if (s_jpeg) { free(s_jpeg); s_jpeg = NULL; }
-    s_jpeg_len = 0;
+    if (s_encoded) { free(s_encoded); s_encoded = NULL; }
+    s_encoded_len = 0;
 }
 
 void album_art_release(void)
 {
-    free_jpeg();
+    free_encoded();
     if (s_pixels) { heap_caps_free(s_pixels); s_pixels = NULL; }
     s_path[0] = 0;
     s_valid = false;
@@ -42,6 +47,22 @@ void album_art_release(void)
 /* ---------------------------------------------------------------
  * FLAC：遍历 metadata block，type==6 为 PICTURE
  * --------------------------------------------------------------- */
+static bool is_png(const uint8_t *data, size_t len)
+{
+    static const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    return len >= sizeof(signature) && memcmp(data, signature, sizeof(signature)) == 0;
+}
+
+static bool copy_picture(const uint8_t *data, size_t len)
+{
+    if (len < 2 || (!is_png(data, len) && !(data[0] == 0xff && data[1] == 0xd8))) return false;
+    s_encoded = (uint8_t *)malloc(len);
+    if (!s_encoded) return false;
+    memcpy(s_encoded, data, len);
+    s_encoded_len = len;
+    return true;
+}
+
 static bool extract_flac(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -69,24 +90,15 @@ static bool extract_flac(const char *path)
                 uint32_t mime_len = ((uint32_t)blk[4] << 24) | ((uint32_t)blk[5] << 16) |
                                     ((uint32_t)blk[6] << 8) | blk[7];
                 uint32_t off = 8 + mime_len;
-                if (off + 4 <= len) {
+                if (mime_len <= len - 12) {
                     uint32_t desc_len = ((uint32_t)blk[off] << 24) | ((uint32_t)blk[off + 1] << 16) |
                                         ((uint32_t)blk[off + 2] << 8) | blk[off + 3];
-                    off += 4 + desc_len;
-                    off += 16;  /* width/height/depth/colors */
-                    if (off + 4 <= len) {
+                    if (len - off >= 24 && desc_len <= len - off - 24) {
+                        off += 20 + desc_len;
                         uint32_t data_len = ((uint32_t)blk[off] << 24) | ((uint32_t)blk[off + 1] << 16) |
                                             ((uint32_t)blk[off + 2] << 8) | blk[off + 3];
                         off += 4;
-                        if (off + data_len <= len && data_len > 128 &&
-                            blk[off] == 0xFF && blk[off + 1] == 0xD8) {
-                            s_jpeg = (uint8_t *)malloc(data_len);
-                            if (s_jpeg) {
-                                memcpy(s_jpeg, blk + off, data_len);
-                                s_jpeg_len = data_len;
-                                ok = true;
-                            }
-                        }
+                        if (data_len <= len - off) ok = copy_picture(blk + off, data_len);
                     }
                 }
             }
@@ -134,10 +146,11 @@ static bool extract_id3(const char *path)
     bool ok = false;
     uint32_t off = 0;
     if (hdr[5] & 0x40) {  /* 扩展头 */
-        if (size >= 4) {
+        if (rd >= 4) {
             uint32_t esz = (ver >= 4) ? id3_syncsafe(tag)
                                       : (((uint32_t)tag[0] << 24) | ((uint32_t)tag[1] << 16) |
                                          ((uint32_t)tag[2] << 8) | tag[3]);
+            if (esz > rd) { free(tag); return false; }
             off = (ver >= 4) ? esz : esz + 4;
         }
     }
@@ -166,16 +179,10 @@ static bool extract_id3(const char *path)
                 while (p < fpos + fsz && tag[p]) p++;
                 p++;
             }
-            if (p + 2 <= fpos + fsz && tag[p] == 0xFF && tag[p + 1] == 0xD8) {
-                uint32_t dlen = fpos + fsz - p;
-                s_jpeg = (uint8_t *)malloc(dlen);
-                if (s_jpeg) {
-                    memcpy(s_jpeg, tag + p, dlen);
-                    s_jpeg_len = dlen;
-                    ok = true;
-                }
+            if (p < fpos + fsz && copy_picture(tag + p, fpos + fsz - p)) {
+                ok = true;
+                break;
             }
-            break;
         }
         off = fpos + fsz;
     }
@@ -188,6 +195,7 @@ static bool extract_id3(const char *path)
  * tjpgd 回调
  * --------------------------------------------------------------- */
 typedef struct {
+    FILE *file;
     const uint8_t *buf;
     size_t len;
     size_t pos;
@@ -198,6 +206,10 @@ typedef struct {
 static size_t in_func(JDEC *jd, uint8_t *buff, size_t n)
 {
     jctx_t *c = (jctx_t *)jd->device;
+    if (c->file) {
+        if (!buff) return fseek(c->file, (long)n, SEEK_CUR) == 0 ? n : 0;
+        return fread(buff, 1, n, c->file);
+    }
     size_t avail = (c->pos < c->len) ? (c->len - c->pos) : 0;
     if (n > avail) n = avail;
     if (buff && n) memcpy(buff, c->buf + c->pos, n);
@@ -220,35 +232,67 @@ static int out_func(JDEC *jd, void *bitmap, JRECT *rect)
     return 1;
 }
 
-/* ---------------------------------------------------------------
- * 对外接口
- * --------------------------------------------------------------- */
-bool album_art_get(const char *path, lv_img_dsc_t *out_dsc)
+static void set_image(unsigned w, unsigned h)
 {
-    if (!path || !out_dsc) return false;
+    memset(&s_dsc, 0, sizeof(s_dsc));
+    s_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_dsc.header.w = w;
+    s_dsc.header.h = h;
+    s_dsc.data_size = w * h * sizeof(lv_color_t);
+    s_dsc.data = (const uint8_t *)s_pixels;
+}
 
-    if (s_valid && strcmp(path, s_path) == 0) {
-        *out_dsc = s_dsc;
-        return true;
+static bool decode_png(const uint8_t *data, size_t len)
+{
+    LodePNGState state;
+    lodepng_state_init(&state);
+    state.decoder.read_text_chunks = 0;
+    state.decoder.max_icc_size = 64 * 1024;
+    state.decoder.zlibsettings.max_output_size = (4u << 20) + 16384;
+    unsigned w = 0, h = 0;
+    unsigned char *rgba = NULL;
+    bool ok = lodepng_inspect(&w, &h, &state, data, len) == 0 &&
+              w && h && w <= 2047 && h <= 2047 && w * h <= (1u << 20) &&
+              lodepng_get_raw_size(w, h, &state.info_png.color) <= (4u << 20) &&
+              lodepng_decode(&rgba, &w, &h, &state, data, len) == 0;
+    lodepng_state_cleanup(&state);
+    if (!ok || !rgba) {
+        if (rgba) lv_mem_free(rgba);
+        return false;
     }
 
-    album_art_release();
+    unsigned step = 1;
+    while (w / (step * 2) >= 196 && h / (step * 2) >= 196) step *= 2;
+    unsigned width = w / step, height = h / step;
+    s_pixels = (lv_color_t *)heap_caps_malloc(width * height * sizeof(lv_color_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_pixels) {
+        const lv_color_t base = lv_color_hex(0x181818);
+        for (unsigned y = 0; y < height; y++) {
+            for (unsigned x = 0; x < width; x++) {
+                const uint8_t *p = rgba + ((y * step) * w + x * step) * 4;
+                lv_color_t c = lv_color_make(p[0], p[1], p[2]);
+                s_pixels[y * width + x] = p[3] == 255 ? c : lv_color_mix(c, base, p[3]);
+            }
+        }
+        set_image(width, height);
+    }
+    lv_mem_free(rgba);
+    return s_pixels != NULL;
+}
 
-    bool got = extract_flac(path);
-    if (!got) got = extract_id3(path);
-    if (!got) return false;
-
+static bool decode_jpeg(FILE *file)
+{
     size_t pool_sz = 512 + 4096;
     uint8_t *pool = (uint8_t *)malloc(pool_sz);
-    if (!pool) { free_jpeg(); return false; }
+    if (!pool) return false;
 
     JDEC jd;
-    jctx_t ctx = { s_jpeg, s_jpeg_len, 0, 0, 0, NULL };
+    jctx_t ctx = { file, s_encoded, s_encoded_len, 0, 0, 0, NULL };
     JRESULT res = jd_prepare(&jd, in_func, pool, pool_sz, &ctx);
     if (res != JDR_OK) {
         ESP_LOGW(TAG, "jd_prepare 失败 (%d)", (int)res);
         free(pool);
-        free_jpeg();
         return false;
     }
 
@@ -256,45 +300,102 @@ bool album_art_get(const char *path, lv_img_dsc_t *out_dsc)
     uint32_t maxdim = jd.width > jd.height ? jd.width : jd.height;
     while (scale < 3 && (maxdim >> (scale + 1)) >= 168) scale++;
 
-    uint32_t w = ((uint32_t)jd.width + (1u << scale) - 1) >> scale;
-    uint32_t h = ((uint32_t)jd.height + (1u << scale) - 1) >> scale;
-    if (w == 0 || h == 0 || (uint64_t)w * h * sizeof(lv_color_t) > (2u << 20)) {
+    uint32_t w = jd.width >> scale;
+    uint32_t h = jd.height >> scale;
+    if (w == 0 || h == 0 || w > 2047 || h > 2047 || (uint64_t)w * h * sizeof(lv_color_t) > (2u << 20)) {
         free(pool);
-        free_jpeg();
         return false;
     }
 
     s_pixels = (lv_color_t *)heap_caps_malloc((size_t)w * h * sizeof(lv_color_t),
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_pixels) s_pixels = (lv_color_t *)malloc((size_t)w * h * sizeof(lv_color_t));
-    if (!s_pixels) { free(pool); free_jpeg(); return false; }
+    if (!s_pixels) { free(pool); return false; }
 
     ctx.w = (uint16_t)w;
     ctx.h = (uint16_t)h;
     ctx.out = s_pixels;
-    ctx.pos = 0;
 
     res = jd_decomp(&jd, out_func, (uint8_t)scale);
     free(pool);
     if (res != JDR_OK) {
         ESP_LOGW(TAG, "jd_decomp 失败 (%d)", (int)res);
-        album_art_release();
+        heap_caps_free(s_pixels);
+        s_pixels = NULL;
         return false;
     }
 
-    memset(&s_dsc, 0, sizeof(s_dsc));
-    s_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-    s_dsc.header.w = (uint16_t)w;
-    s_dsc.header.h = (uint16_t)h;
-    s_dsc.data_size = (uint32_t)(w * h * sizeof(lv_color_t));
-    s_dsc.data = (const uint8_t *)s_pixels;
+    set_image(w, h);
+    ESP_LOGI(TAG, "封面解码成功 %dx%d -> %ux%u", jd.width, jd.height, (unsigned)w, (unsigned)h);
+    return true;
+}
 
+static bool decode_file(FILE *file)
+{
+    uint8_t head[8];
+    if (fread(head, 1, sizeof(head), file) != sizeof(head)) return false;
+    if (head[0] == 0xff && head[1] == 0xd8) return fseek(file, 0, SEEK_SET) == 0 && decode_jpeg(file);
+    if (!is_png(head, sizeof(head)) || fseek(file, 0, SEEK_END) != 0) return false;
+    long length = ftell(file);
+    if (length < 33 || length > (2L << 20) || fseek(file, 0, SEEK_SET) != 0) return false;
+    size_t size = (size_t)length;
+    auto *data = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!data) return false;
+    bool ok = fread(data, 1, size, file) == size && decode_png(data, size);
+    heap_caps_free(data);
+    return ok;
+}
+
+static bool load_directory_cover(const char *track)
+{
+    const char *slash = strrchr(track, '/');
+    const char *filename = slash ? slash + 1 : track;
+    const char *dot = strrchr(filename, '.');
+    size_t prefix = filename - track;
+    if (prefix >= sizeof(s_path)) return false;
+    char path[sizeof(s_path) + sizeof("albumart.jpeg")];
+    memcpy(path, track, prefix);
+    static const char *const common[] = {"cover", "folder", "albumart", "album", "front"};
+    static const char *const extensions[] = {".jpg", ".png", ".jpeg"};
+    auto try_stem = [&](const char *stem, size_t length) {
+        if (!length || prefix + length + sizeof(".jpeg") > sizeof(path)) return false;
+        memcpy(path + prefix, stem, length);
+        for (const char *ext : extensions) {
+            memcpy(path + prefix + length, ext, strlen(ext) + 1);
+            FILE *file = fopen(path, "rb");
+            if (!file) continue;
+            bool ok = decode_file(file);
+            fclose(file);
+            if (ok) {
+                ESP_LOGI(TAG, "目录封面: %s", path);
+                return true;
+            }
+        }
+        return false;
+    };
+    if (dot && try_stem(filename, dot - filename)) return true;
+    for (const char *name : common) {
+        if (try_stem(name, strlen(name))) return true;
+    }
+    return false;
+}
+
+bool album_art_get(const char *path, lv_img_dsc_t *out_dsc)
+{
+    if (!path || !*path || !out_dsc) return false;
+    if (s_valid && strcmp(path, s_path) == 0) {
+        *out_dsc = s_dsc;
+        return true;
+    }
+    album_art_release();
+    bool decoded = false;
+    if (extract_flac(path) || extract_id3(path)) {
+        decoded = is_png(s_encoded, s_encoded_len) ? decode_png(s_encoded, s_encoded_len) : decode_jpeg(NULL);
+    }
+    free_encoded();
+    if (!decoded && !load_directory_cover(path)) return false;
     snprintf(s_path, sizeof(s_path), "%s", path);
     s_valid = true;
     *out_dsc = s_dsc;
-
-    free_jpeg();   /* JPEG 数据用完即可释放，像素保留 */
-
-    ESP_LOGI(TAG, "封面解码成功 %dx%d -> %ux%u", jd.width, jd.height, w, h);
     return true;
 }

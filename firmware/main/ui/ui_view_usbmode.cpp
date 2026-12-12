@@ -102,17 +102,18 @@ static lv_obj_t* mode_card(lv_obj_t *parent, int y,
 {
     lv_obj_t *card = ui_card_create(parent, 0, y, CARD_W, CARD_H);
 
-    lv_obj_t *tile = ui_icon_tile_create(card, 18, 18, 44, 14, icon, g1, g2);
+    lv_obj_t *tile = ui_icon_tile_create(card, 18, (CARD_H - UI_ICON_TILE) / 2,
+                                         UI_ICON_TILE, UI_ICON_TILE_RADIUS, icon, g1, g2);
 
     lv_obj_t *t = ui_label_create(card, title, UI_FONT_CJK_M, UI_COL_TEXT);
     lv_obj_set_width(t, 260);
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(t, 76, 20);
+    lv_obj_set_pos(t, 86, 26);
 
     lv_obj_t *d = ui_label_create(card, desc, UI_FONT_CJK_S, UI_COL_TEXT2);
     lv_obj_set_width(d, 300);
     lv_label_set_long_mode(d, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(d, 76, 56);
+    lv_obj_set_pos(d, 86, 60);
 
     lv_obj_t *arrow = ui_label_create(card, LV_SYMBOL_RIGHT, UI_FONT_SM, UI_COL_ACCENT);
     lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -18, 0);
@@ -139,11 +140,11 @@ lv_obj_t* ui_view_usbmode_create(void)
 
     ui_nav_header_create(page, 14, "桌面", "USB 模式", back_home_cb, NULL);
 
-    mode_card(page, CARD_Y0, &ui_icon_headset, UI_GRAD_UAC_A, UI_GRAD_UAC_B,
+    mode_card(page, CARD_Y0, &ui_icon_headset, UI_COL_TEXT, UI_COL_TEXT,
               "USB DAC 声卡", "把本机当作电脑 USB 声卡使用", dac_cb);
 
     mode_card(page, CARD_Y0 + CARD_H + CARD_GAP, &ui_icon_folder,
-              UI_GRAD_FILES_A, UI_GRAD_FILES_B,
+              UI_COL_TEXT, UI_COL_TEXT,
               "U盘 (MSC) 模式", "把 TF 卡当作电脑 U 盘使用", msc_cb);
 
     lv_obj_t *hint = ui_label_create(page, "提示：USB 声卡会占用 USB 接口；U 盘模式需重启切换到 MSC 固件。",

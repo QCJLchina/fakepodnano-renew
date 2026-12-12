@@ -28,7 +28,7 @@
 #define LCD_PIN_DATA3           13      /* TFT_SDA3 (QSPI D3) */
 
 #define LCD_PIN_TE              6       /* 撕裂效果同步信号 (可选) */
-#define LCD_QSPI_PCLK_HZ        (40 * 1000 * 1000)  /* 40MHz；80MHz 也可但需 PCB 走线良好 */
+#define LCD_QSPI_PCLK_HZ        (80 * 1000 * 1000)
 
 #define LCD_SPI_HOST            SPI2_HOST
 #define LCD_BITS_PER_PIXEL      16      /* RGB565, 0x3A = 0x55 */
