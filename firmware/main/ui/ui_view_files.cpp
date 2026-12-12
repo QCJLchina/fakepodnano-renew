@@ -43,8 +43,8 @@ static const char *TAG = "FILES";
 #define MAX_ENTRIES     160
 #define ROW_W           424
 #define ROW_H           62
-#define ROW_ICON        34
-#define ROW_ICON_R      9
+#define ROW_ICON        42
+#define ROW_ICON_R      12
 #define ROW_GAP         8
 #define ROW_PAD         14
 #define TEXT_X          (ROW_PAD + ROW_ICON + 10)
@@ -100,11 +100,11 @@ static lv_obj_t* flat_tile(lv_obj_t *parent, int x, int y, int size, int radius,
 {
     lv_obj_t *t = lv_obj_create(parent);
     lv_obj_remove_style_all(t);
-    lv_obj_clear_flag(t, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(t, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(t, size, size);
     lv_obj_set_pos(t, x, y);
     lv_obj_set_style_bg_color(t, bg, 0);
-    lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(t, LV_OPA_50, 0);
     lv_obj_set_style_radius(t, radius, 0);
     lv_obj_set_style_border_width(t, 0, 0);
     lv_obj_set_style_pad_all(t, 0, 0);
@@ -207,15 +207,15 @@ static void add_row(const char *name, const char *full_path, bool is_dir, uint64
         lv_obj_add_event_cb(row, row_click_cb, LV_EVENT_CLICKED, ctx);
     }
 
-    /* 左侧 34x34 图标位 */
+    ui_press_feedback(row);
     if (is_dir) {
         lv_obj_t *tile = flat_tile(row, ROW_PAD, (ROW_H - ROW_ICON) / 2, ROW_ICON, ROW_ICON_R,
-                                   UI_COL_ACCENT_SOFT);
-        lv_obj_t *img = ui_icon_create(tile, 0, 0, &ui_icon_folder, UI_COL_ACCENT);
+                                   UI_COL_FILES_BG);
+        lv_obj_t *img = ui_icon_create(tile, 0, 0, &ui_icon_folder, UI_COL_FILES_FG);
         lv_obj_center(img);
     } else {
         lv_obj_t *tile = flat_tile(row, ROW_PAD, (ROW_H - ROW_ICON) / 2, ROW_ICON, ROW_ICON_R,
-                                   UI_COL_PILL);
+                                   UI_COL_ACCENT_SOFT);
         char ext[8];
         ext_upper(name, ext, sizeof(ext));
         lv_obj_t *tag = ui_label_create(tile, ext, UI_FONT_TINY, UI_COL_ACCENT);
@@ -224,7 +224,7 @@ static void add_row(const char *name, const char *full_path, bool is_dir, uint64
 
     /* 中间：文件名 + 副标题 */
     lv_obj_t *nm = ui_label_create(row, name, UI_FONT_CJK_S, UI_COL_TEXT);
-    lv_obj_set_width(nm, ROW_W - TEXT_X - 96);
+    lv_obj_set_size(nm, ROW_W - TEXT_X - 42, UI_FONT_CJK_S->line_height);
     lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(nm, TEXT_X, 9);
 
@@ -238,25 +238,13 @@ static void add_row(const char *name, const char *full_path, bool is_dir, uint64
         snprintf(sub, sizeof(sub), "音频文件");
     }
     lv_obj_t *subl = ui_label_create(row, sub, UI_FONT_CJK_S, UI_COL_TEXT2);
-    lv_obj_set_width(subl, ROW_W - TEXT_X - 96);
+    lv_obj_set_width(subl, ROW_W - TEXT_X - 42);
     lv_label_set_long_mode(subl, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(subl, TEXT_X, 34);
 
-    /* 右侧 */
-    if (is_dir) {
-        char cnt[16];
-        snprintf(cnt, sizeof(cnt), "%d 首", count_tracks_in(full_path));
-        lv_obj_t *cl = ui_label_create(row, cnt, UI_FONT_CJK_S, UI_COL_TEXT2);
-        lv_obj_align(cl, LV_ALIGN_RIGHT_MID, -30, 0);
-
-        lv_obj_t *arrow = ui_label_create(row, LV_SYMBOL_RIGHT, UI_FONT_SM, UI_COL_TEXT3);
-        lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -12, 0);
-    } else if (size_bytes > 0) {
-        char sz[24];
-        fmt_size(size_bytes, sz, sizeof(sz));
-        lv_obj_t *sl = ui_label_create(row, sz, UI_FONT_CJK_S, UI_COL_TEXT2);
-        lv_obj_align(sl, LV_ALIGN_RIGHT_MID, -14, 0);
-    }
+    lv_obj_t *action = ui_label_create(row, is_dir ? LV_SYMBOL_RIGHT : LV_SYMBOL_PLAY,
+                                       UI_FONT_SM, is_dir ? UI_COL_TEXT3 : UI_COL_ACCENT);
+    lv_obj_align(action, LV_ALIGN_RIGHT_MID, -16, 0);
 }
 
 /* ---------------------------------------------------------------
@@ -311,11 +299,11 @@ static void files_refresh(void)
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", s_path, ent->d_name);
         struct stat st;
-        bool isdir = (stat(full, &st) == 0) && S_ISDIR(st.st_mode);
-        if (isdir) continue;
+        bool valid = stat(full, &st) == 0;
+        if (valid && S_ISDIR(st.st_mode)) continue;
         if (!ext_is_playable(ent->d_name)) continue;
         if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < MIN_INTERNAL_HEAP) { truncated = true; break; }
-        add_row(ent->d_name, full, false, (stat(full, &st) == 0) ? (uint64_t)st.st_size : 0);
+        add_row(ent->d_name, full, false, valid ? (uint64_t)st.st_size : 0);
         count++;
     }
     closedir(dir);
@@ -370,7 +358,7 @@ lv_obj_t* ui_view_files_create(void)
     lv_obj_t *pre = ui_label_create(page, "路径:", UI_FONT_CJK_S, UI_COL_TEXT2);
     lv_obj_set_pos(pre, 0, 44);
     s_lbl_path = ui_label_create(page, FILE_ROOT, UI_FONT_CJK_S, UI_COL_ACCENT);
-    lv_obj_set_width(s_lbl_path, ROW_W - 34);
+    lv_obj_set_size(s_lbl_path, ROW_W - 34, UI_FONT_CJK_S->line_height);
     lv_label_set_long_mode(s_lbl_path, LV_LABEL_LONG_DOT);
     lv_obj_align_to(s_lbl_path, pre, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
 

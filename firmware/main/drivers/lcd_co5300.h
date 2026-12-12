@@ -60,13 +60,7 @@ esp_err_t lcd_show_test_pattern(esp_lcd_panel_handle_t panel);
  * ================================================================== */
 
 /**
- * @brief 同步式绘制：提交一块区域，并【等待 QSPI DMA 真正传输完成】再返回
- *
- * esp_lcd_panel_draw_bitmap() 是异步的（提交即返回）。IDF 文档要求 color 缓冲区的
- * 复用时刻必须在 on_color_trans_done 之后；直接紧接着调用 lv_disp_flush_ready()
- * 在「PSRAM 缓冲 + psram_dma_direct=0」时因为内部会 memcpy 而侥幸安全，
- * 但换成内部 DMA 内存或打开 psram_dma_direct 就是真竞态。本函数按契约做对。
- *
+ * @brief 同步提交并等待传输完成
  * @param x_start,y_start  起始坐标（含）
  * @param x_end,y_end      结束坐标（不含）
  * @param color_data       RGB565 像素数据
@@ -75,6 +69,10 @@ esp_err_t lcd_show_test_pattern(esp_lcd_panel_handle_t panel);
  */
 esp_err_t lcd_draw_bitmap_sync(int x_start, int y_start, int x_end, int y_end,
                                const void *color_data, uint32_t timeout_ms);
+
+esp_err_t lcd_submit_bitmap(int x_start, int y_start, int x_end, int y_end,
+                            const void *color_data);
+esp_err_t lcd_wait_bitmap(uint32_t timeout_ms);
 
 /**
  * @brief 等待下一个 TE（vblank）上升沿，用于把写 GRAM 的时刻对齐到消隐期

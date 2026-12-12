@@ -29,7 +29,7 @@
 
 static const char *TAG = "UI_MGR";
 
-#define LVGL_BUF_LINES  (24) /* 单缓冲，460*24*2 = 22.1KB，放内部 DMA RAM */
+#define LVGL_BUF_LINES 28
 
 static SemaphoreHandle_t s_lvgl_mux = NULL;
 static lv_disp_drv_t s_disp_drv;
@@ -37,7 +37,6 @@ static lv_disp_draw_buf_t s_disp_buf;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
 static bool s_touch_ok = false;
-static uint32_t s_flush_timeout_cnt = 0;
 static volatile uint32_t s_flush_cnt = 0;  /* flush 次数，用于 UI 心跳诊断 */
 static bool s_flush_needs_te = true;   /* 本刷新周期的第一块数据是否还等着对齐 TE */
 
@@ -111,11 +110,19 @@ ui_view_type_t ui_get_current_view(void)
 /* ---------------------------------------------------------------
  * LVGL 驱动回调对接
  * --------------------------------------------------------------- */
+static void lvgl_wait_cb(lv_disp_drv_t *drv)
+{
+    for (int retry = 0; ; ++retry) {
+        esp_err_t result = lcd_wait_bitmap(LCD_FLUSH_TIMEOUT_MS);
+        if (result == ESP_OK) break;
+        if (retry == 0) ESP_LOGW(TAG, "LCD DMA timeout");
+        if (retry >= 9) ESP_ERROR_CHECK(result);
+    }
+    lv_disp_flush_ready(drv);
+}
+
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
-    /* 每个刷新周期只在【第一块】数据写 GRAM 之前对齐一次 vblank。
-     * 放在这里而不是 render_start_cb，是因为真正写显存的时刻才是撕裂的成因：
-     * 先把整帧渲染到 RAM（不碰面板），再在 TE 上升沿开始 DMA，撕裂最小。 */
     if (s_flush_needs_te) {
         s_flush_needs_te = false;
         if (lcd_te_sync_enabled()) {
@@ -123,23 +130,15 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
         }
     }
 
-    /* 同步提交：color 缓冲是内部 DMA 内存，SPI 驱动直接对它做 DMA，不再拷贝，
-     * 所以必须等 DMA 真正传完才能 flush_ready 把缓冲交还 LVGL，否则下一帧 CPU
-     * 写入会与 DMA 读同一块内存（真实竞态）。横向撕裂由下面的 TE 对齐消除。 */
-    esp_err_t err = lcd_draw_bitmap_sync(area->x1, area->y1,
-                                        area->x2 + 1, area->y2 + 1,
-                                        color_map, LCD_FLUSH_TIMEOUT_MS);
-    if (err == ESP_ERR_TIMEOUT) {
-        /* 超时一般是总线配置异常；不阻塞 UI，只在前几次打日志 */
-        if (s_flush_timeout_cnt < 3) {
-            ESP_LOGW(TAG, "刷新等待 DMA 完成超时 (%u)", (unsigned)(s_flush_timeout_cnt + 1));
-        }
-        s_flush_timeout_cnt++;
+    esp_err_t result = lcd_submit_bitmap(area->x1, area->y1, area->x2 + 1, area->y2 + 1, color_map);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "LCD submit failed: %s", esp_err_to_name(result));
+        lv_disp_flush_ready(drv);
+        return;
     }
-
-    /* 即使超时也必须调用，否则 LVGL 会永久卡在等这块缓冲区 */
+    const bool last = lv_disp_flush_is_last(drv);
+    if (last || !drv->draw_buf->buf2) lvgl_wait_cb(drv);
     s_flush_cnt++;
-    lv_disp_flush_ready(drv);
 }
 
 /* 每个刷新周期开始（此时只做 CPU 渲染、还没碰面板）→ 标记"下一块 flush 要等 TE"。
@@ -209,7 +208,7 @@ static void lvgl_task(void *arg)
 {
     ESP_LOGI(TAG, "LVGL 渲染引擎任务已启动 (Core 0)");
 
-    uint32_t timer_cnt = 0;
+    int64_t last_update_us = 0;
     int64_t last_hb_us = 0;
     while (1) {
         uint32_t delay_ms = 10;
@@ -227,9 +226,8 @@ static void lvgl_task(void *arg)
             }
 
             /* 每 200ms 刷新当前前台页面的状态数据 */
-            timer_cnt += delay_ms;
-            if (timer_cnt >= 200) {
-                timer_cnt = 0;
+            if (now_us - last_update_us >= 200000) {
+                last_update_us = now_us;
                 if (s_current_view == UI_VIEW_HOME) {
                     ui_view_home_update();
                 } else if (s_current_view == UI_VIEW_PLAYER) {
@@ -256,7 +254,7 @@ static void lvgl_task(void *arg)
 
             ui_unlock();
         }
-        if (delay_ms < 5) delay_ms = 5;
+        if (delay_ms < 1) delay_ms = 1;
         if (delay_ms > 50) delay_ms = 50;
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
@@ -297,8 +295,10 @@ void ui_switch_view(ui_view_type_t view)
     s_last_activity_us = esp_timer_get_time();
     if (view == UI_VIEW_HOME && s_screen_home) {
         lv_scr_load(s_screen_home);
+        ui_view_home_update();
     } else if (view == UI_VIEW_PLAYER && s_screen_player) {
         lv_scr_load(s_screen_player);
+        ui_view_player_update();
     } else if (view == UI_VIEW_UAC && s_screen_uac) {
         lv_scr_load(s_screen_uac);
     } else if (view == UI_VIEW_FILES && s_screen_files) {
@@ -315,7 +315,7 @@ void ui_switch_view(ui_view_type_t view)
  * --------------------------------------------------------------- */
 esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t io)
 {
-    ESP_LOGI(TAG, "正在初始化 UI 管理器与 LVGL 8.3...");
+    ESP_LOGI(TAG, "正在初始化 UI 管理器与 LVGL 8.4...");
 
     s_panel_handle = panel;
     s_lvgl_mux = xSemaphoreCreateMutex();
@@ -323,26 +323,22 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     /* 1. 初始化 LVGL 库 */
     lv_init();
 
-    /* 2. 帧缓冲放【内部 DMA RAM】（单缓冲，460 * 24 * 2 = 22.1KB）
-     *    原因：PSRAM 缓冲 + psram_dma_direct=0 时，SPI 驱动每次 flush 都要在内部
-     *    RAM 里再申请一块同样大的 bounce buffer（46 行≈43KB）；内部 RAM 碎片化后
-     *    直接 ESP_ERR_NO_MEM → 花屏/卡死。而 psram_dma_direct=1 在 IDF 5.5 上实测
-     *    会挂死第一次 flush。改成内部 DMA 缓冲后 esp_ptr_dma_capable()=true，
-     *    驱动直接 DMA、不做任何临时分配；flush_cb 里的同步等待保证不复用竞态。
-     *    单缓冲足够：flush 是同步的，双缓冲本来也拿不到流水重叠。 */
     size_t buf_size = LCD_H_RES * LVGL_BUF_LINES * sizeof(lv_color_t);
     lv_color_t *buf1 = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!buf1) {
         ESP_LOGE(TAG, "内部 DMA 分配 LVGL 渲染缓冲区失败 (%u 字节)！", (unsigned)buf_size);
         return ESP_ERR_NO_MEM;
     }
-    lv_disp_draw_buf_init(&s_disp_buf, buf1, NULL, LCD_H_RES * LVGL_BUF_LINES);
+    auto *buf2 = (lv_color_t*)heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buf2) ESP_LOGW(TAG, "LCD using single DMA buffer");
+    lv_disp_draw_buf_init(&s_disp_buf, buf1, buf2, LCD_H_RES * LVGL_BUF_LINES);
 
     /* 3. 注册显示设备驱动 */
     lv_disp_drv_init(&s_disp_drv);
     s_disp_drv.hor_res = LCD_H_RES;
     s_disp_drv.ver_res = LCD_V_RES;
     s_disp_drv.flush_cb = lvgl_flush_cb;
+    s_disp_drv.wait_cb = lvgl_wait_cb;
     s_disp_drv.rounder_cb = lvgl_rounder_cb;
     s_disp_drv.render_start_cb = lvgl_render_start_cb;   /* 每帧开始前对齐 TE/vblank */
     s_disp_drv.draw_buf = &s_disp_buf;
@@ -398,7 +394,8 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     indev_drv.type = LV_INDEV_TYPE_POINTER;
     indev_drv.disp = disp;
     indev_drv.read_cb = lvgl_touch_cb;
-    lv_indev_drv_register(&indev_drv);
+    if (!lv_indev_drv_register(&indev_drv)) return ESP_ERR_NO_MEM;
+    lv_timer_set_period(indev_drv.read_timer, 10);
 
     /* 5. 创建 2ms 高精度心跳定时器 */
     const esp_timer_create_args_t tick_args = {
@@ -409,7 +406,6 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     esp_timer_create(&tick_args, &tick_timer);
     esp_timer_start_periodic(tick_timer, 2000);
 
-    /* 6. 创建两套页面视图 */
     if (ui_lock(portMAX_DELAY)) {
         s_screen_home = ui_view_home_create();
         s_screen_player = ui_view_player_create();
@@ -418,7 +414,6 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
         s_screen_settings = ui_view_settings_create();
         s_screen_usb_mode = ui_view_usbmode_create();
 
-        /* 默认呈现桌面主页（2x2 宫格） */
         lv_scr_load(s_screen_home);
         s_last_activity_us = esp_timer_get_time();
         ui_unlock();

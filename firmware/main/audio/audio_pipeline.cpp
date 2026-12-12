@@ -18,7 +18,6 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include "esp_timer.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
 
@@ -28,35 +27,42 @@ static i2s_chan_handle_t s_tx_chan = NULL;
 static SemaphoreHandle_t s_lock = NULL;
 static audio_owner_t s_owner = AUDIO_OWNER_NONE;
 static audio_format_t s_current_fmt = {
-    .sample_rate = 44100,       /* 本地播放统一 44.1k/16bit 输出（本板实测唯一可出声档） */
-    .bits_per_sample = 16,
+    .sample_rate = 48000,
+    .bits_per_sample = 32,      /* 必须与 AUDIO_OUTPUT_SLOT_BITS 一致：链路固定 32bit 槽 */
     .channels = 2,
 };
-static uint8_t s_current_volume = 80;
-static bool s_is_muted = false;
+struct OutputControls {
+    uint8_t volume = 80;
+    bool muted = false;
+};
+static OutputControls s_player_controls;
+static OutputControls s_usb_controls;
+static bool s_controls_pending = true;
 
-/* ---------------- 输出格式策略 ----------------
- * 本地播放：**统一输出 16bit / 44.1kHz**（不管源 FLAC 是 16/24bit、
- *   44.1/48/88.2/96/192k，一律软件重采样成 16bit/44.1k 再送 CS43131）。
- *   44.1k/16bit 是本板唯一实测确认能出声的档位；48k 实测无声（CS43131 ASP
- *   在 48k 下的分频/时序还没调通），所以固定用 44.1k。
- * USB 声卡（AUDIO_OWNER_UAC）：仍按主机下发的采样率/位深直通（≤96k）。
- * DoP（176.4k/24bit）作为例外直通，不做重采样。
- */
-#define OUT_RATE_FIXED     44100
-#define OUT_RATE_HI        96000
-#define OUT_CHANNELS_FIXED 2
-
-/* 硬件可直接输出的采样率（I2S 主时钟 256×fs，CS43131 分频档 a5 已覆盖） */
-static bool hw_rate_supported(uint32_t rate)
+static OutputControls &active_controls()
 {
-    return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000;
+    return s_owner == AUDIO_OWNER_UAC ? s_usb_controls : s_player_controls;
 }
 
-/* 硬件可直接输出的字长：16 bit 走 16-bit slot，24/32 bit 走 32-bit slot */
-static bool hw_bits_supported(uint8_t bits)
+#define OUT_RATE_FIXED     48000
+#define OUT_CHANNELS_FIXED 2
+
+/* 输出链路固定 32bit 槽：任何源格式都转成 int32 左对齐立体声。
+ * 槽宽的唯一来源是 AUDIO_OUTPUT_SLOT_BITS（见 dac_cs43131.h），
+ * CS43131 的 ASP 常量与这里必须一致，改动只应发生在那一处。 */
+#define OUT_BITS_FIXED     AUDIO_OUTPUT_SLOT_BITS
+
+/* 编译期守住「重采样输出宽度」与「I2S 槽宽」的一致性 */
+_Static_assert(OUT_BITS_FIXED == 32,
+               "I2S 槽宽与 CS43131 ASP 常量（0x04/0x07/0x0F/LCPR=0x3F）绑定为 32bit");
+
+static uint32_t s_dac_rate = 0;         /* DAC 当前已配置的采样率，0 = 尚未启动播放链路 */
+
+/* I2S 能直接承载的采样率，其余回落到 48 kHz */
+static bool hw_rate_supported(uint32_t rate)
 {
-    return bits == 16 || bits == 24 || bits == 32;
+    return rate == 32000 || rate == 44100 || rate == 48000 || rate == 88200 ||
+           rate == 96000 || rate == 176400 || rate == 192000;
 }
 
 static audio_format_t s_src_fmt = {
@@ -68,7 +74,7 @@ static uint32_t s_conv_rate = OUT_RATE_FIXED;  /* 需要重采样时的目标采
 static bool   s_conv_enabled = false;
 static double s_src_pos = 0.0;          /* 重采样相位（可跨块为负） */
 static int32_t s_prev[2] = { 0, 0 };    /* 上一块最后一帧，用于跨块插值 */
-static int16_t *s_conv_buf = NULL;      /* 重采样输出缓冲：复用，避免每块 malloc 打碎内部堆 */
+static int32_t *s_conv_buf = NULL;      /* 重采样输出缓冲（int32 左对齐）：复用，避免每块 malloc 打碎内部堆 */
 static size_t   s_conv_cap = 0;         /* 当前容量（样本数，含双声道） */
 
 /* 前置声明：均衡器系数重算（reconfig 中调用，定义在文件后部） */
@@ -91,14 +97,6 @@ static void phase_set(pipe_phase_t phase)
     portEXIT_CRITICAL(&s_phase_mux);
 }
 
-static bool phase_is(pipe_phase_t phase)
-{
-    portENTER_CRITICAL(&s_phase_mux);
-    bool same = s_phase == phase;
-    portEXIT_CRITICAL(&s_phase_mux);
-    return same;
-}
-
 static bool pipeline_lock(void)
 {
     if (!s_lock) return false;
@@ -110,51 +108,16 @@ static void pipeline_unlock(void)
     if (s_lock) xSemaphoreGive(s_lock);
 }
 
-/* 24-bit PCM 在 ESP-IDF 上必须放进 32-bit slot，且样本左对齐。 */
-static i2s_std_slot_config_t make_slot(const audio_format_t *fmt)
+/* I2S 槽配置：固定 32bit Philips/立体声，不可按格式切换。
+ * 与 CS43131 侧 ASP（32bit 槽）严格配对，见 dac_cs43131.h 的 AUDIO_OUTPUT_SLOT_BITS。 */
+static i2s_std_slot_config_t make_slot_fixed_32bit(void)
 {
-    i2s_data_bit_width_t width = I2S_DATA_BIT_WIDTH_16BIT;
-    if (fmt->bits_per_sample == 32 || fmt->bits_per_sample == 24) {
-        width = I2S_DATA_BIT_WIDTH_32BIT;
-    } else if (fmt->bits_per_sample == 8) {
-        width = I2S_DATA_BIT_WIDTH_8BIT;
-    }
     i2s_std_slot_config_t slot = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
-        width,
-        fmt->channels == 1 ? I2S_SLOT_MODE_MONO : I2S_SLOT_MODE_STEREO
+        I2S_DATA_BIT_WIDTH_32BIT,
+        I2S_SLOT_MODE_STEREO
     );
-    if (fmt->bits_per_sample == 24 || fmt->bits_per_sample == 32) {
-        slot.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
-    }
+    slot.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
     return slot;
-}
-
-/* 按 Philips / MSB(左对齐) 重新配置 I2S 槽格式（需先停通道） */
-static esp_err_t slot_reformat(bool msb)
-{
-    if (!s_tx_chan) return ESP_ERR_INVALID_STATE;
-    i2s_channel_disable(s_tx_chan);
-
-    i2s_data_bit_width_t width = I2S_DATA_BIT_WIDTH_16BIT;
-    if (s_current_fmt.bits_per_sample == 32 || s_current_fmt.bits_per_sample == 24) {
-        width = I2S_DATA_BIT_WIDTH_32BIT;
-    }
-    i2s_slot_mode_t mode = (s_current_fmt.channels == 1) ? I2S_SLOT_MODE_MONO : I2S_SLOT_MODE_STEREO;
-
-    i2s_std_slot_config_t slot;
-    if (msb) {
-        i2s_std_slot_config_t tmp = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(width, mode);
-        slot = tmp;
-    } else {
-        i2s_std_slot_config_t tmp = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(width, mode);
-        slot = tmp;
-    }
-    if (s_current_fmt.bits_per_sample == 24 || s_current_fmt.bits_per_sample == 32) {
-        slot.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
-    }
-    esp_err_t e = i2s_channel_reconfig_std_slot(s_tx_chan, &slot);
-    i2s_channel_enable(s_tx_chan);
-    return e;
 }
 
 /* ---------------------------------------------------------------
@@ -176,13 +139,8 @@ static esp_err_t i2s_driver_setup(const audio_format_t *fmt)
 
     /* 2. 标准 Philips 模式配置 */
     i2s_std_config_t std_cfg = {
-        .clk_cfg = {
-            .sample_rate_hz = fmt->sample_rate,
-            .clk_src = I2S_CLK_SRC_DEFAULT, /* ESP32-S3 默认高精时钟 */
-            .ext_clk_freq_hz = 0,
-            .mclk_multiple = I2S_MCLK_MULTIPLE_256,
-        },
-        .slot_cfg = make_slot(fmt),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(fmt->sample_rate),
+        .slot_cfg = make_slot_fixed_32bit(),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = (gpio_num_t)AUDIO_I2S_BCK_IO,
@@ -233,15 +191,12 @@ esp_err_t audio_pipeline_init(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 1. 初始化 CS43131 硬件与模拟链路
-     * 用 v2（按 Linux cs43130 驱动的完整上电时序）而不是 v4：
-     *   - v4 切外部 24.576MHz 时钟（本板实测切完 I2C 失联/无声），且没关耳机检测；
-     *   - v2 留在内部 RCO 22.5792MHz（正好供 44.1k 族），关掉 HP_DETECT，
-     *     并补了 DXD13/DXD2/DXD14/DXD15 的耳放与模拟上电时序。 */
-    esp_err_t ret = cs43131_init_vendor(i2c_bus, s_current_fmt.sample_rate,
-                                        (uint8_t)s_current_fmt.bits_per_sample);
+    /* 1. CS43131 只做控制口验证（复位 + 探测 + DevId 校验），不开耳放：
+     *    耳放/晶振/ASP 由首次播放时的 audio_pipeline_reconfig() 触发，
+     *    避免开机就给耳机放大器上电（待机功耗与常驻底噪）。 */
+    esp_err_t ret = cs43131_init(i2c_bus);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "CS43131 初始化失败: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "CS43131 控制口初始化失败: %s", esp_err_to_name(ret));
         return ret;
     }
 
@@ -250,9 +205,6 @@ esp_err_t audio_pipeline_init(void)
     if (ret != ESP_OK) {
         return ret;
     }
-
-    /* 同步默认音量 */
-    cs43131_set_volume(i2c_bus, s_current_volume);
 
     ESP_LOGI(TAG, "音频管线初始化成功 (CS43131 + I2S DMA 就绪)！");
     return ESP_OK;
@@ -266,12 +218,12 @@ esp_err_t audio_pipeline_acquire(audio_owner_t who)
     if (who == AUDIO_OWNER_NONE) return ESP_ERR_INVALID_ARG;
     if (!pipeline_lock()) return ESP_ERR_TIMEOUT;
     esp_err_t ret = ESP_OK;
-    if ((s_phase != PIPE_IDLE && s_phase != PIPE_HELD) ||
-        (s_owner != AUDIO_OWNER_NONE && s_owner != who)) {
+    if (s_phase != PIPE_IDLE) {
         ret = ESP_ERR_INVALID_STATE;
     } else {
         s_owner = who;
-        s_phase = PIPE_HELD;
+        s_controls_pending = true;
+        phase_set(PIPE_HELD);
     }
     pipeline_unlock();
     return ret;
@@ -282,7 +234,7 @@ void audio_pipeline_release(audio_owner_t who)
     if (!pipeline_lock()) return;
     if (s_owner == who && (s_phase == PIPE_HELD || s_phase == PIPE_QUIESCE)) {
         s_owner = AUDIO_OWNER_NONE;
-        s_phase = PIPE_IDLE;
+        phase_set(PIPE_IDLE);
     }
     pipeline_unlock();
 }
@@ -301,74 +253,18 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 本地播放 → 一律 16bit/44.1k；USB 声卡 → 主机格式（≤96k 直通）；DoP 直通。
-     * 其余情况（单声道、非标准帧率、>96k 的非播放源）重采样到 44.1k 或 96k。 */
-    audio_format_t src = *fmt;
-    bool native = hw_rate_supported(src.sample_rate) &&
-                  hw_bits_supported(src.bits_per_sample) &&
-                  src.channels == OUT_CHANNELS_FIXED;
-    bool need_conv = !native;
-    /* DoP（176.4k / 24bit / 立体声）必须直通：重采样会破坏 0x05/0xFA 标记 */
-    bool dsd_dop = (src.sample_rate == 176400 &&
-                    src.bits_per_sample == 24 &&
-                    src.channels == OUT_CHANNELS_FIXED);
-
-    /* 本地播放：统一输出 44.1k/16bit；源本来就是 44.1k/16bit 立体声则直通 */
-    bool fixed_playback = (s_owner == AUDIO_OWNER_PLAYER);
-    if (fixed_playback) {
-        need_conv = !(src.sample_rate == OUT_RATE_FIXED &&
-                      src.bits_per_sample == 16 &&
-                      src.channels == OUT_CHANNELS_FIXED);
-    }
-    if (dsd_dop) need_conv = false;
-
-    /* 安全阀：24/32bit 直通需要 32-bit 槽位，I2S DMA 缓冲会翻倍。内部 DMA 池不够时
-     * IDF 的 i2s_channel_reconfig_std_slot() 分配失败后还会空指针解引用 → 直接重启。
-     * 所以先检查内部 DMA 可用量，不够就降级成 16bit 重采样输出。 */
-    if (!need_conv && src.bits_per_sample > 16) {
-        size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (dma_free < 40 * 1024) {
-            ESP_LOGW(TAG, "内部 DMA 内存不足(%uKB)，%u bit 直通降级为 16bit 重采样",
-                     (unsigned)(dma_free / 1024), (unsigned)src.bits_per_sample);
-            need_conv = true;
-        }
-    }
-
-    audio_format_t hw = src;
-    if (need_conv) {
-        s_conv_rate = fixed_playback
-                        ? OUT_RATE_FIXED
-                        : ((src.sample_rate > OUT_RATE_HI) ? OUT_RATE_HI : OUT_RATE_FIXED);
-        hw.sample_rate = s_conv_rate;
-        hw.bits_per_sample = 16;
-        hw.channels = OUT_CHANNELS_FIXED;
-    } else {
-        s_conv_rate = src.sample_rate;
-    }
-
-    if (s_src_fmt.sample_rate == src.sample_rate &&
-        s_src_fmt.bits_per_sample == src.bits_per_sample &&
-        s_src_fmt.channels == src.channels &&
-        s_conv_enabled == need_conv &&
-        s_current_fmt.sample_rate == hw.sample_rate &&
-        s_current_fmt.bits_per_sample == hw.bits_per_sample &&
-        s_current_fmt.channels == hw.channels) {
+    const audio_format_t src = *fmt;
+    if (!src.sample_rate || (src.channels != 1 && src.channels != 2) ||
+        (src.bits_per_sample != 16 && src.bits_per_sample != 24 && src.bits_per_sample != 32)) {
         pipeline_unlock();
-        return ESP_OK;
+        return ESP_ERR_INVALID_ARG;
     }
-
-    s_src_fmt = src;
-    s_conv_enabled = need_conv;
-    s_src_pos = 0.0;
-    s_prev[0] = 0;
-    s_prev[1] = 0;
-
-    fmt = &hw;   /* 之后一律按硬件格式配置 I2S/DAC */
-
-    ESP_LOGI(TAG, "重配音频输出: 源 %lu Hz/%d bit/%dch → 输出 %lu Hz/%d bit/%dch（%s）",
-             (unsigned long)src.sample_rate, src.bits_per_sample, src.channels,
-             (unsigned long)hw.sample_rate, hw.bits_per_sample, hw.channels,
-             need_conv ? "软件重采样" : "直通");
+    audio_format_t hw = src;
+    hw.channels = OUT_CHANNELS_FIXED;
+    hw.bits_per_sample = OUT_BITS_FIXED;
+    if (!hw_rate_supported(src.sample_rate)) hw.sample_rate = OUT_RATE_FIXED;
+    const bool need_conv = src.bits_per_sample == 16 || src.channels == 1 ||
+                           src.sample_rate != hw.sample_rate;
 
     phase_set(PIPE_QUIESCE);
 
@@ -379,14 +275,8 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
         writers = s_writers;
         portEXIT_CRITICAL(&s_phase_mux);
         if (writers > 0) {
-            pipeline_unlock();
             vTaskDelay(1);
             spins++;
-            if (!pipeline_lock()) return ESP_ERR_TIMEOUT;
-            if (s_phase == PIPE_IDLE) {
-                pipeline_unlock();
-                return ESP_ERR_INVALID_STATE;
-            }
         }
     }
     if (writers > 0) {
@@ -395,44 +285,43 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
         return ESP_ERR_TIMEOUT;
     }
     phase_set(PIPE_APPLY);
-
-    i2c_master_bus_handle_t i2c_bus = board_i2c_bus_get();
-    if (i2c_bus) {
-        /* 44.1k/16bit 是 init_v2 已经配好的档位，不必再重下发 ASP 表；
-         * 其它格式（USB 声卡）才需要重新配置 DAC 串口。 */
-        bool dac_same = (fmt->sample_rate == 44100 && fmt->bits_per_sample == 16);
-        if (!dac_same) {
-            /* 采样率切换不能只改 0x01000B(a5)：原厂 ASP 表里 0x040011/13/15/17 与
-             * 0x050000/0x050001 都是 a5 的副本，不同步重写会让 NUM/DEN 与 LRCK
-             * 不匹配，表现为变调/失真/无声。cs43131_set_stream() 会整表重下发。 */
-            cs43131_set_stream(fmt->sample_rate, fmt->bits_per_sample);
+    esp_err_t ret = ESP_OK;
+    if (s_dac_rate != hw.sample_rate || s_controls_pending) {
+        auto bus = board_i2c_bus_get();
+        const bool rate_changed = s_dac_rate != hw.sample_rate;
+        ret = bus ? cs43131_set_mute(bus, true) : ESP_ERR_INVALID_STATE;
+        s_dac_rate = 0;
+        if (ret == ESP_OK && s_current_fmt.sample_rate != hw.sample_rate) {
+            if (s_current_fmt.sample_rate) ret = i2s_channel_disable(s_tx_chan);
+            if (ret == ESP_OK) {
+                s_current_fmt.sample_rate = 0;
+                i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(hw.sample_rate);
+                ret = i2s_channel_reconfig_std_clock(s_tx_chan, &clock);
+                if (ret == ESP_OK) ret = i2s_channel_enable(s_tx_chan);
+                if (ret == ESP_OK) s_current_fmt = hw;
+            }
         }
-        /* 音量/静音再确认一次，避免被意外静音 */
-        cs43131_set_volume(i2c_bus, s_current_volume);
-        cs43131_set_mute(i2c_bus, s_is_muted);
+        if (ret == ESP_OK && rate_changed) ret = cs43131_start_playback(bus, hw.sample_rate);
+        if (ret == ESP_OK) ret = cs43131_set_volume(bus, active_controls().volume);
+        if (ret == ESP_OK) ret = cs43131_set_mute(bus, active_controls().muted);
+        if (ret == ESP_OK) {
+            s_dac_rate = hw.sample_rate;
+            s_controls_pending = false;
+        }
     }
-
-    esp_err_t ret = i2s_channel_disable(s_tx_chan);
-    if (ret != ESP_OK) {
-        phase_set(PIPE_HELD);
-        pipeline_unlock();
-        return ret;
-    }
-
-    i2s_std_clk_config_t clk_cfg = {
-        .sample_rate_hz = fmt->sample_rate,
-        .clk_src = I2S_CLK_SRC_DEFAULT,
-        .ext_clk_freq_hz = 0,
-        .mclk_multiple = I2S_MCLK_MULTIPLE_256,
-    };
-    ret = i2s_channel_reconfig_std_clock(s_tx_chan, &clk_cfg);
     if (ret == ESP_OK) {
-        i2s_std_slot_config_t slot_cfg = make_slot(fmt);
-        ret = i2s_channel_reconfig_std_slot(s_tx_chan, &slot_cfg);
+        s_src_fmt = src;
+        s_conv_enabled = need_conv;
+        s_conv_rate = hw.sample_rate;
+        s_src_pos = 0;
+        s_prev[0] = s_prev[1] = 0;
+        eq_recompute();
+        ESP_LOGI(TAG, "PCM %lu Hz/%u bit/%u ch -> I2S %lu Hz/32 bit",
+                 (unsigned long)src.sample_rate, src.bits_per_sample, src.channels,
+                 (unsigned long)hw.sample_rate);
+    } else {
+        ESP_LOGE(TAG, "I2S/DAC setup failed: %s", esp_err_to_name(ret));
     }
-    esp_err_t en = i2s_channel_enable(s_tx_chan);
-    if (ret == ESP_OK) ret = en;
-    if (ret == ESP_OK) { s_current_fmt = *fmt; eq_recompute(); }
     phase_set(PIPE_HELD);
     pipeline_unlock();
     return ret;
@@ -548,8 +437,8 @@ static const void *eq_process(const void *data, size_t size_bytes, size_t *out_l
 }
 
 /* ---------------------------------------------------------------
- * 保底重采样：仅在源格式超出硬件能力时启用（目标见 s_conv_rate）
- * 硬件的原生直通能力见 hw_rate_supported() / hw_bits_supported()。
+ * 转为立体声 int32 左对齐，仅在目标采样率不同时插值。
+ * 源样本统一取到 int32 满量程域（16bit 左移 16），输出也是 int32。
  * --------------------------------------------------------------- */
 static inline int32_t src_sample_at(const void *base, int32_t idx, int ch, const audio_format_t *f)
 {
@@ -557,18 +446,15 @@ static inline int32_t src_sample_at(const void *base, int32_t idx, int ch, const
     int c = (f->channels == 1) ? 0 : (ch > 1 ? 1 : ch);
     if (f->bits_per_sample == 16) {
         const int16_t *p = (const int16_t *)base;
-        return p[(size_t)idx * f->channels + c];
+        return (int32_t)p[(size_t)idx * f->channels + c] * 65536;
     }
+    /* 24bit / 32bit 样本在内存里都是"左对齐 32 位"（解码器已 <<8 / 原样） */
     const int32_t *p = (const int32_t *)base;
-    int32_t v = p[(size_t)idx * f->channels + c];
-    /* 24bit / 32bit 样本在内存里都是"左对齐 32 位"（解码器已 <<8 / 原样）。
-     * 输出是 int16，要取最高 16 位 → 统一右移 16。
-     * （之前 24bit 只移 8 位，得到的是 24bit 量级，再被 clamp 削顶 → 呲啦啦噪声） */
-    return v >> 16;
+    return p[(size_t)idx * f->channels + c];
 }
 
-/* 返回写入 out 的 int16 样本个数（立体声交错） */
-static size_t conv_to_fixed(const void *data, size_t in_bytes, int16_t *out, size_t out_cap_samples)
+/* 返回写入 out 的 int32 样本个数（立体声交错，左对齐） */
+static size_t conv_to_fixed(const void *data, size_t in_bytes, int32_t *out, size_t out_cap_samples)
 {
     const audio_format_t *f = &s_src_fmt;
     size_t bytes_per_sample = (f->bits_per_sample == 16) ? 2 : 4;
@@ -577,6 +463,13 @@ static size_t conv_to_fixed(const void *data, size_t in_bytes, int16_t *out, siz
     uint32_t n = (uint32_t)(in_bytes / bpf);
     if (n == 0) return 0;
 
+    if (f->sample_rate == s_conv_rate) {
+        for (size_t frame = 0; frame < n; ++frame) {
+            out[2 * frame] = src_sample_at(data, frame, 0, f);
+            out[2 * frame + 1] = f->channels == 1 ? out[2 * frame] : src_sample_at(data, frame, 1, f);
+        }
+        return 2 * n;
+    }
     double ratio = (double)f->sample_rate / (double)s_conv_rate;
     size_t o = 0;
     while (o + 2 <= out_cap_samples) {
@@ -587,9 +480,9 @@ static size_t conv_to_fixed(const void *data, size_t in_bytes, int16_t *out, siz
             int32_t s0 = src_sample_at(data, i0, ch, f);
             int32_t s1 = src_sample_at(data, i0 + 1, ch, f);
             double v = (double)s0 + ((double)s1 - (double)s0) * frac;
-            if (v > 32767.0) v = 32767.0;
-            else if (v < -32768.0) v = -32768.0;
-            out[o + (size_t)ch] = (int16_t)v;
+            if (v > 2147483647.0) v = 2147483647.0;
+            else if (v < -2147483648.0) v = -2147483648.0;
+            out[o + (size_t)ch] = (int32_t)v;
         }
         o += OUT_CHANNELS_FIXED;
         s_src_pos += ratio;
@@ -608,9 +501,10 @@ static size_t conv_to_fixed(const void *data, size_t in_bytes, int16_t *out, siz
  * --------------------------------------------------------------- */
 esp_err_t audio_pipeline_write(const void *data, size_t size_bytes, size_t *bytes_written, uint32_t timeout_ms)
 {
+    if (bytes_written) *bytes_written = 0;
     if (!s_tx_chan || !data) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_phase_mux);
-    if (s_phase != PIPE_HELD) {
+    if (s_phase != PIPE_HELD || s_controls_pending || !s_dac_rate || s_writers) {
         portEXIT_CRITICAL(&s_phase_mux);
         return ESP_ERR_INVALID_STATE;
     }
@@ -623,18 +517,30 @@ esp_err_t audio_pipeline_write(const void *data, size_t size_bytes, size_t *byte
     if (s_conv_enabled) {
         size_t bpf = (((s_src_fmt.bits_per_sample == 16) ? 2 : 4) * s_src_fmt.channels);
         size_t in_frames = bpf ? (size_bytes / bpf) : 0;
-        double ratio = (double)s_src_fmt.sample_rate / (double)s_conv_rate;
-        size_t out_frames = (size_t)(ratio > 0.0 ? ((double)in_frames / ratio) : 0.0) + 16;
+        size_t out_frames = in_frames;
+        if (s_src_fmt.sample_rate != s_conv_rate) {
+            out_frames = ((uint64_t)(in_frames + 1) * s_conv_rate) / s_src_fmt.sample_rate + 2;
+        }
         size_t need = out_frames * OUT_CHANNELS_FIXED;
+
         if (need > s_conv_cap) {
-            int16_t *nb = (int16_t *)realloc(s_conv_buf, need * sizeof(int16_t));
-            if (nb) { s_conv_buf = nb; s_conv_cap = need; }
+            int32_t *nb = (int32_t *)realloc(s_conv_buf, need * sizeof(int32_t));
+            if (!nb) {
+                /* 绝不能退回"按原始位宽直通"：链路已声明 32bit 槽，
+                 * 送 16bit 数据只会变成满音量噪声。直接报错让播放层停播。 */
+                portENTER_CRITICAL(&s_phase_mux);
+                s_writers--;
+                portEXIT_CRITICAL(&s_phase_mux);
+                ESP_LOGE(TAG, "重采样缓冲扩容失败(%u 样本)，停止写入", (unsigned)need);
+                return ESP_ERR_NO_MEM;
+            }
+            s_conv_buf = nb;
+            s_conv_cap = need;
         }
-        if (s_conv_buf && s_conv_cap >= need) {
-            size_t got = conv_to_fixed(data, size_bytes, s_conv_buf, need);
-            out = s_conv_buf;
-            out_len = got * sizeof(int16_t);
-        }
+
+        size_t got = conv_to_fixed(data, size_bytes, s_conv_buf, need);
+        out = s_conv_buf;
+        out_len = got * sizeof(int32_t);
     }
 
     if (out_len == 0) {
@@ -648,30 +554,10 @@ esp_err_t audio_pipeline_write(const void *data, size_t size_bytes, size_t *byte
     size_t eq_len = out_len;
     const void *eq_out = eq_process(out, out_len, &eq_len);
 
-    esp_err_t ret = i2s_channel_write(s_tx_chan, eq_out, eq_len, bytes_written, pdMS_TO_TICKS(timeout_ms));
-
-    /* 诊断：每 2 秒打印写入量、I2S 返回值、样本峰值（0 峰值=送进去就是静音） */
-    {
-        static int64_t s_last_pcm_log = 0;
-        int64_t now_us = esp_timer_get_time();
-        if (now_us - s_last_pcm_log >= 2000000) {
-            s_last_pcm_log = now_us;
-            int peak = 0;
-            if (s_current_fmt.bits_per_sample == 16 && eq_len >= 2) {
-                const int16_t *sp = (const int16_t *)eq_out;
-                size_t n = eq_len / 2;
-                if (n > 4096) n = 4096;
-                for (size_t i = 0; i < n; i++) {
-                    int v = sp[i]; if (v < 0) v = -v;
-                    if (v > peak) peak = v;
-                }
-            }
-            ESP_LOGI(TAG, "PCM 诊断: 送 %u B, 写回 %u B, ret=%s, 峰值=%d, 输出 %lu Hz/%dbit",
-                     (unsigned)eq_len, (unsigned)(bytes_written ? *bytes_written : 0),
-                     esp_err_to_name(ret), peak,
-                     (unsigned long)s_current_fmt.sample_rate, s_current_fmt.bits_per_sample);
-        }
-    }
+    size_t sent = 0;
+    esp_err_t ret = i2s_channel_write(s_tx_chan, eq_out, eq_len, &sent, timeout_ms);
+    if (ret == ESP_OK && sent != eq_len) ret = ESP_ERR_TIMEOUT;
+    if (bytes_written) *bytes_written = ret == ESP_OK ? size_bytes : 0;
 
     portENTER_CRITICAL(&s_phase_mux);
     s_writers--;
@@ -689,116 +575,55 @@ esp_err_t audio_pipeline_flush(void)
 /* ---------------------------------------------------------------
  * 音量控制
  * --------------------------------------------------------------- */
+static esp_err_t update_volume(uint8_t volume, bool usb)
+{
+    if (!pipeline_lock()) return ESP_ERR_TIMEOUT;
+    if (volume > 100) volume = 100;
+    auto &controls = usb ? s_usb_controls : active_controls();
+    const bool apply = s_owner != AUDIO_OWNER_NONE && &controls == &active_controls() &&
+                       !s_controls_pending && s_dac_rate;
+    esp_err_t result = apply ? cs43131_set_volume(board_i2c_bus_get(), volume) : ESP_OK;
+    if (result == ESP_OK) controls.volume = volume;
+    pipeline_unlock();
+    return result;
+}
+
 esp_err_t audio_pipeline_set_volume(uint8_t volume)
 {
-    if (volume > 100) volume = 100;
-    s_current_volume = volume;
-    i2c_master_bus_handle_t i2c_bus = board_i2c_bus_get();
-    if (i2c_bus) {
-        cs43131_set_volume(i2c_bus, volume);
-    }
-    return ESP_OK;
+    return update_volume(volume, false);
+}
+
+esp_err_t audio_pipeline_set_usb_volume(uint8_t volume)
+{
+    return update_volume(volume, true);
 }
 
 uint8_t audio_pipeline_get_volume(void)
 {
-    return s_current_volume;
+    if (!pipeline_lock()) return 0;
+    uint8_t volume = active_controls().volume;
+    pipeline_unlock();
+    return volume;
+}
+
+static esp_err_t update_mute(bool mute, bool usb)
+{
+    if (!pipeline_lock()) return ESP_ERR_TIMEOUT;
+    auto &controls = usb ? s_usb_controls : active_controls();
+    const bool apply = s_owner != AUDIO_OWNER_NONE && &controls == &active_controls() &&
+                       !s_controls_pending && s_dac_rate;
+    esp_err_t result = apply ? cs43131_set_mute(board_i2c_bus_get(), mute) : ESP_OK;
+    if (result == ESP_OK) controls.muted = mute;
+    pipeline_unlock();
+    return result;
 }
 
 esp_err_t audio_pipeline_set_mute(bool mute)
 {
-    s_is_muted = mute;
-    i2c_master_bus_handle_t i2c_bus = board_i2c_bus_get();
-    if (i2c_bus) {
-        cs43131_set_mute(i2c_bus, mute);
-    }
-    return ESP_OK;
+    return update_mute(mute, false);
 }
 
-/* ---------------------------------------------------------------
- * 测试音：直接经 I2S -> CS43131 -> 耳放 输出，用于排查 DAC 通路
- * --------------------------------------------------------------- */
-esp_err_t audio_pipeline_play_test_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct)
+esp_err_t audio_pipeline_set_usb_mute(bool mute)
 {
-    if (!s_tx_chan) return ESP_ERR_INVALID_STATE;
-
-    if (audio_pipeline_acquire(AUDIO_OWNER_PLAYER) != ESP_OK) {
-        ESP_LOGW(TAG, "测试音：输出被占用（USB 声卡？），请先退出 DAC 页");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    audio_pipeline_set_mute(false);
-    audio_pipeline_set_volume(volume_pct);
-
-    /* 统一 44.1k/16bit 输出：先做一次完整初始化（复位/晶振/耳放/音量/静音），
-     * 再输出 1kHz 正弦。音质档位不再扫描——任何源格式都由 write 层重采样。 */
-    i2c_master_bus_handle_t bus = board_i2c_bus_get();
-    if (bus) {
-        cs43131_init_v2(bus, OUT_RATE_FIXED, 16);
-    }
-
-    audio_format_t fmt = {
-        .sample_rate = OUT_RATE_FIXED,
-        .bits_per_sample = 16,
-        .channels = OUT_CHANNELS_FIXED
-    };
-    audio_pipeline_reconfig(&fmt);
-
-    {
-        int bits = 16;
-        const int frames = 512;
-        size_t bytes_per = sizeof(int16_t);
-        void *buf = malloc((size_t)frames * 2 * bytes_per);
-        if (!buf) {
-            audio_pipeline_release(AUDIO_OWNER_PLAYER);
-            return ESP_ERR_NO_MEM;
-        }
-
-        uint32_t sr = OUT_RATE_FIXED;
-        uint32_t total = (sr * ms) / 1000u;
-        double phase = 0.0;
-        double step = 2.0 * M_PI * (double)freq_hz / (double)sr;
-        uint32_t done = 0;
-        while (done < total) {
-            for (int i = 0; i < frames; i++) {
-                double s = sin(phase) * 12000.0;
-                ((int16_t *)buf)[i * 2] = (int16_t)s;
-                ((int16_t *)buf)[i * 2 + 1] = (int16_t)s;
-                phase += step;
-                if (phase > 2.0 * M_PI) phase -= 2.0 * M_PI;
-            }
-            size_t written = 0;
-            audio_pipeline_write(buf, (size_t)frames * 2 * bytes_per, &written, 100);
-            done += (uint32_t)frames;
-        }
-        free(buf);
-    }
-
-    audio_pipeline_release(AUDIO_OWNER_PLAYER);
-    ESP_LOGI(TAG, "组合轮播结束：哪一组是干净正弦音请反馈组号 1~4");
-    return ESP_OK;
-}
-
-/* ---------------------------------------------------------------
- * bring-up 诊断：依次套用 5 种 DAC 初始化档位，各播 1.2s 1kHz 测试音。
- * 用途：在真实硬件上确定 CS43131 能出声的配置，避免继续盲改。
- * --------------------------------------------------------------- */
-extern "C" void audio_pipeline_dac_probe(void)
-{
-    /* 实测：bit2（外部 24.576M 时钟）会让 CS43131 I2C 立刻失联，必须排除 */
-    static const int profiles[] = {0, 1, 2, 3};
-    const int n = (int)(sizeof(profiles) / sizeof(profiles[0]));
-    for (int i = 0; i < n; i++) {
-        int p = profiles[i];
-        cs43131_set_probe_profile(p);
-        ESP_LOGI(TAG, "=== DAC 探测 %d/%d profile=%d [%s%s%s] 播 1kHz ===",
-                 i + 1, n, p,
-                 (p & 1) ? "v4帧编码 " : "",
-                 (p & 2) ? "开耳机检测 " : "",
-                 (p & 4) ? "外部24.576M " : "");
-        audio_pipeline_play_test_tone(1000, 1200, 70);
-        vTaskDelay(pdMS_TO_TICKS(400));
-    }
-    cs43131_set_probe_profile(0);
-    ESP_LOGI(TAG, "=== DAC 探测结束（恢复 profile 0）===");
+    return update_mute(mute, true);
 }

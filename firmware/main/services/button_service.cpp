@@ -57,20 +57,12 @@ static void toggle_play_pause(void)
 }
 
 /* 音量步进（上键 +5 / 下键 -5），作用于 CS43131 硬件音量 */
-static int s_btn_vol = -1;
-
 static void volume_step(int delta)
 {
-    if (s_btn_vol < 0) {
-        player_status_t st;
-        player_get_status(&st);
-        s_btn_vol = (st.volume > 0) ? st.volume : 80;
-    }
-    int v = s_btn_vol + delta;
+    int v = audio_pipeline_get_volume() + delta;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
-    s_btn_vol = v;
-    audio_pipeline_set_volume((uint8_t)v);
+    if (player_set_volume((uint8_t)v) != ESP_OK) return;
     ESP_LOGI(TAG, "硬件音量 %s -> %d%%", delta > 0 ? "+" : "-", v);
 }
 

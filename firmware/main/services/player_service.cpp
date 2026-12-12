@@ -20,7 +20,16 @@
 
 static const char *TAG = "PLAYER_SVC";
 
-#define PCM_CHUNK_BYTES (4096)
+#define PCM_CHUNK_BYTES (1152 * 2 * sizeof(int16_t))
+
+extern const uint8_t demo_start[] asm("_binary_NightLine_mp3_start");
+extern const uint8_t demo_end[] asm("_binary_NightLine_mp3_end");
+
+static FILE *open_track(const char *path)
+{
+    if (strcmp(path, PLAYER_DEMO_PATH) != 0) return fopen(path, "rb");
+    return fmemopen(const_cast<uint8_t *>(demo_start), demo_end - demo_start, "rb");
+}
 
 static player_status_t s_status = {
     .state = PLAYER_STATE_STOPPED,
@@ -47,6 +56,22 @@ static void player_release_output(void)
     }
 }
 
+static void player_output_error(esp_err_t error)
+{
+    ESP_LOGE(TAG, "Audio output failed: %s", esp_err_to_name(error));
+    player_release_output();
+    if (s_decoder) {
+        s_decoder->close();
+        delete s_decoder;
+        s_decoder = NULL;
+    }
+    if (s_current_file) {
+        fclose(s_current_file);
+        s_current_file = NULL;
+    }
+    s_status.state = PLAYER_STATE_ERROR;
+}
+
 /* ---------------------------------------------------------------
  * 核心后台播放线程
  * --------------------------------------------------------------- */
@@ -54,11 +79,7 @@ static void player_task(void *arg)
 {
     ESP_LOGI(TAG, "播放服务线程已启动");
 
-    /* 在 PSRAM 中分配 PCM 搬运临时缓冲（4KB） */
-    uint8_t *pcm_buf = (uint8_t*)heap_caps_malloc(PCM_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pcm_buf) {
-        pcm_buf = (uint8_t*)malloc(PCM_CHUNK_BYTES);
-    }
+    uint8_t *pcm_buf = static_cast<uint8_t *>(arg);
 
     while (1) {
         /* 1. 检查是否有新曲目播放请求 */
@@ -80,7 +101,7 @@ static void player_task(void *arg)
             s_req_seek = false;
 
             /* 打开新文件 */
-            s_current_file = fopen(s_next_path, "rb");
+            s_current_file = open_track(s_next_path);
             if (s_current_file) {
                 s_decoder = audio_decoder_create_for_file(s_next_path, s_current_file);
                 if (s_decoder) {
@@ -102,7 +123,12 @@ static void player_task(void *arg)
                         continue;
                     }
                     s_output_held = true;
-                    audio_pipeline_reconfig(&s_status.track_info.fmt);
+                    esp_err_t setup = audio_pipeline_reconfig(&s_status.track_info.fmt);
+                    if (setup != ESP_OK) {
+                        player_output_error(setup);
+                        xSemaphoreGive(s_mutex);
+                        continue;
+                    }
                     ESP_LOGI(TAG, "开始播放: %s (格式: %lu Hz, %d bit, %d 声道)",
                              s_status.current_path,
                              (unsigned long)s_status.track_info.fmt.sample_rate,
@@ -161,7 +187,13 @@ static void player_task(void *arg)
 
             if (ok && out_bytes > 0) {
                 size_t written = 0;
-                audio_pipeline_write(pcm_buf, out_bytes, &written, 200);
+                esp_err_t result = audio_pipeline_write(pcm_buf, out_bytes, &written, 200);
+                if (result != ESP_OK) {
+                    xSemaphoreTake(s_mutex, portMAX_DELAY);
+                    player_output_error(result);
+                    xSemaphoreGive(s_mutex);
+                    continue;
+                }
 
                 const audio_track_info_t *info = s_decoder->get_info();
                 if (info && s_mutex && xSemaphoreTake(s_mutex, 0) == pdTRUE) {
@@ -173,6 +205,8 @@ static void player_task(void *arg)
                 ESP_LOGI(TAG, "曲目播放完成: %s", s_status.current_path);
                 xSemaphoreTake(s_mutex, portMAX_DELAY);
                 s_status.state = PLAYER_STATE_COMPLETED;
+                const bool demo = strcmp(s_status.current_path, PLAYER_DEMO_PATH) == 0;
+                if (demo) s_status.current_time_sec = s_status.total_time_sec;
                 if (s_decoder) {
                     s_decoder->close();
                     delete s_decoder;
@@ -185,6 +219,7 @@ static void player_task(void *arg)
                 player_release_output();
                 xSemaphoreGive(s_mutex);
 
+                if (demo) continue;
                 if (s_play_mode == PLAY_MODE_REPEAT_ONE) {
                     player_play(s_status.current_path);
                 } else {
@@ -209,16 +244,20 @@ esp_err_t player_service_init(void)
     s_mutex = xSemaphoreCreateMutex();
     if (!s_mutex) return ESP_ERR_NO_MEM;
 
-    /* 解码暂存已放到堆上；12KB 覆盖 fopen/解码调用链，避免再把整帧 PCM 放回栈 */
+    void *buffer = heap_caps_malloc(PCM_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buffer) buffer = malloc(PCM_CHUNK_BYTES);
+    if (!buffer) {
+        vSemaphoreDelete(s_mutex);
+        s_mutex = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     BaseType_t ret = xTaskCreatePinnedToCore(
-        player_task,
-        "player_task",
-        12288,
-        NULL,
-        5,  /* 高于普通任务 */
-        &s_task_handle,
-        1   /* CPU 1 */
-    );
+        player_task, "player_task", 24576, buffer, 5, &s_task_handle, 1);
+    if (ret != pdPASS) {
+        free(buffer);
+        vSemaphoreDelete(s_mutex);
+        s_mutex = NULL;
+    }
 
     return (ret == pdPASS) ? ESP_OK : ESP_FAIL;
 }
@@ -387,7 +426,6 @@ play_mode_t player_get_play_mode(void)
 esp_err_t player_set_volume(uint8_t vol)
 {
     if (vol > 100) vol = 100;
-    s_status.volume = vol;
     return audio_pipeline_set_volume(vol);
 }
 
@@ -397,4 +435,5 @@ void player_get_status(player_status_t *out_status)
     if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
     *out_status = s_status;
     if (s_mutex) xSemaphoreGive(s_mutex);
+    out_status->volume = audio_pipeline_get_volume();
 }

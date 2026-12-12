@@ -1,19 +1,3 @@
-/**
- * FAKE_POD_NANO 本地播放页（全新重构版）
- * ==============================================================
- * 视觉基准：prototype/index.html 的 .player-page / .album-art-card / .track-meta
- *          → design_ref/player.png（460x460 设计截图，2x 渲染）。
- *
- * 用户专项反馈落实：
- *   1. 彻底弃用老式黑胶圆盘，默认使用设计稿的高质感 196x196 圆角专辑卡片（深蓝灰渐变 + 同心环
- *      + 专辑/艺术家名称，有内嵌封面时展示真实封面图）；
- *   2. 底部控制区扩展为 5 键高阶 DAP 排布：
- *      [ 🔀 随机播放 ]  [ ⏮ 上一曲 ]  [ ▶/⏸ 播放暂停 (70px金橙主键) ]  [ ⏭ 下一曲 ]  [ 🔁 循环模式 ]
- *   3. 顶部去除冗余的 VOL 80% 文字（音量全靠全屏上下滑手势与物理按键触发，中央弹出高质感 HUD）；
- *   4. 随机播放与循环模式（列表循环/单曲循环/顺序播放）具备完整状态切换与 HUD 提示，
- *      并与 player_service 底层播放逻辑真实联动。
- */
-
 #include "ui_view_player.h"
 
 #include "ui_manager.h"
@@ -22,7 +6,6 @@
 #include "ui_icons.h"
 
 #include "player_service.h"
-#include "album_art.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -56,12 +39,6 @@ static lv_obj_t *s_img_repeat   = NULL;
 static bool s_shuffle_on = false;
 static int  s_repeat_mode = 0;  /* 0: 列表循环 (All), 1: 单曲循环 (1), 2: 顺序播放 (Off) */
 
-/* 现代圆角专辑封面卡片（196x196，圆角 24） */
-static lv_obj_t *s_album_card   = NULL;  /* 封面卡片主容器 */
-static lv_obj_t *s_card_artist  = NULL;  /* 无封面时的同心环内艺术家大字 */
-static lv_obj_t *s_card_album   = NULL;  /* 无封面时的同心环内曲名/唱片小字 */
-static lv_obj_t *s_img_cover    = NULL;  /* 真实专辑封面图片图层 */
-static lv_img_dsc_t s_cover_dsc;
 static char s_cover_path[256] = {0};
 
 /* 居中弹出式 HUD 胶囊（用于手势音量调节与播放模式切换提示） */
@@ -72,6 +49,7 @@ static lv_timer_t *s_hud_timer  = NULL;
 
 /* 进度防抖缓存 */
 static int s_last_pct = -1;
+static int s_last_state = -1;
 
 /* ---------------------------------------------------------------
  * 小工具
@@ -96,52 +74,6 @@ static void label_ellipsis(lv_obj_t *lbl, int w)
     if (!lbl) return;
     lv_obj_set_width(lbl, w);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
-}
-
-static void track_title(char *out, size_t out_len, const player_status_t *st)
-{
-    if (!out || out_len < 2) return;
-    out[0] = '\0';
-
-    const char *path = st->current_path;
-    const char *name = strrchr(path, '/');
-    name = name ? (name + 1) : path;
-    if (!name || !*name) return;
-
-    size_t len = strlen(name);
-    const char *dot = strrchr(name, '.');
-    if (dot && dot != name) len = (size_t)(dot - name);
-    if (len >= out_len) len = out_len - 1;
-    memcpy(out, name, len);
-    out[len] = '\0';
-}
-
-static void track_artist(char *out, size_t out_len, const player_status_t *st)
-{
-    if (!out || out_len < 2) return;
-    out[0] = '\0';
-
-    char base[256];
-    track_title(base, sizeof(base), st);
-    size_t blen = strlen(base);
-
-    const char *sep = NULL;
-    for (size_t i = 0; i + 2 < blen; i++) {
-        if (base[i] == ' ' && base[i + 1] == '-' && base[i + 2] == ' ') {
-            sep = base + i + 3;
-            break;
-        }
-    }
-    if (!sep) return;
-
-    size_t len = strlen(sep);
-    for (size_t i = 0; i + 1 < len; i++) {
-        if (sep[i] == ' ' && sep[i + 1] == '(') { len = i; break; }
-    }
-    while (len > 0 && sep[len - 1] == ' ') len--;
-    if (len >= out_len) len = out_len - 1;
-    memcpy(out, sep, len);
-    out[len] = '\0';
 }
 
 static void fmt_khz(char *out, size_t out_len, uint32_t sr)
@@ -204,11 +136,7 @@ static void update_mode_buttons(void)
             s_shuffle_on ? UI_COL_ACCENT : UI_COL_TEXT3, 0);
     }
     if (s_btn_shuffle) {
-        lv_obj_set_style_bg_color(s_btn_shuffle,
-            s_shuffle_on ? UI_COL_ACCENT_SOFT : UI_COL_PILL, 0);
-        lv_obj_set_style_border_color(s_btn_shuffle,
-            s_shuffle_on ? UI_COL_ACCENT_LINE : UI_COL_SURFACE_LINE, 0);
-        lv_obj_set_style_border_width(s_btn_shuffle, s_shuffle_on ? 1 : 0, 0);
+        lv_obj_set_style_bg_opa(s_btn_shuffle, s_shuffle_on ? LV_OPA_40 : LV_OPA_TRANSP, 0);
     }
 
     if (s_img_repeat) {
@@ -220,11 +148,7 @@ static void update_mode_buttons(void)
     }
     if (s_btn_repeat) {
         bool active = (s_repeat_mode < 2);
-        lv_obj_set_style_bg_color(s_btn_repeat,
-            active ? UI_COL_ACCENT_SOFT : UI_COL_PILL, 0);
-        lv_obj_set_style_border_color(s_btn_repeat,
-            active ? UI_COL_ACCENT_LINE : UI_COL_SURFACE_LINE, 0);
-        lv_obj_set_style_border_width(s_btn_repeat, active ? 1 : 0, 0);
+        lv_obj_set_style_bg_opa(s_btn_repeat, active ? LV_OPA_40 : LV_OPA_TRANSP, 0);
     }
 }
 
@@ -240,6 +164,10 @@ static void btn_play_click_cb(lv_event_t *e)
         player_pause();
     } else if (st.state == PLAYER_STATE_PAUSED) {
         player_resume();
+    } else if (st.state == PLAYER_STATE_COMPLETED && st.current_path[0]) {
+        player_play(st.current_path);
+    } else if (st.state == PLAYER_STATE_STOPPED && !st.current_path[0]) {
+        player_play(PLAYER_DEMO_PATH);
     }
 }
 
@@ -289,7 +217,7 @@ static void volume_step(int delta)
     int v = (int)st.volume + delta;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
-    player_set_volume((uint8_t)v);
+    if (player_set_volume((uint8_t)v) != ESP_OK) return;
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%d%%", v);
@@ -327,13 +255,13 @@ static void progress_tap_cb(lv_event_t *e)
     int w = lv_area_get_width(&c);
     if (w <= 0) return;
 
-    int pct = (int)((p.x - c.x1) * 100 / w);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-
     player_status_t st;
     player_get_status(&st);
-    player_seek((uint32_t)((uint32_t)st.total_time_sec * (uint32_t)pct / 100u));
+    if (!st.total_time_sec || w < 2) return;
+    int offset = p.x - c.x1;
+    if (offset < 0) offset = 0;
+    if (offset >= w) offset = w - 1;
+    player_seek((uint32_t)((uint64_t)st.total_time_sec * offset / (w - 1)));
 }
 
 /* ---------------------------------------------------------------
@@ -341,6 +269,9 @@ static void progress_tap_cb(lv_event_t *e)
  * --------------------------------------------------------------- */
 lv_obj_t* ui_view_player_create(void)
 {
+    s_last_pct = -1;
+    s_last_state = -1;
+    s_cover_path[0] = 0;
     s_screen = ui_screen_create();
     s_page   = ui_page_create(s_screen);   /* 内边距 18/14，内容宽 424 */
 
@@ -361,60 +292,17 @@ lv_obj_t* ui_view_player_create(void)
     lv_obj_add_event_cb(pill, btn_home_click_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_align(pill, LV_ALIGN_LEFT_MID, 0, 0);
 
-    /* 中：格式徽标（如 FLAC 96kHz 24bit） */
-    lv_obj_t *badge = ui_badge_create(hdr, 0, 0, "FLAC 96kHz 24bit",
+    lv_obj_t *badge = ui_badge_create(hdr, 0, 0, "Hi-Fi Player",
                                       UI_COL_ACCENT, UI_COL_ACCENT_SOFT,
                                       UI_COL_ACCENT_LINE, 24, &s_lbl_badge);
-    lv_obj_align(badge, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(badge, LV_ALIGN_RIGHT_MID, 0, 0);
     if (s_lbl_badge) lv_label_set_long_mode(s_lbl_badge, LV_LABEL_LONG_DOT);
 
-    /* ===== 2. 现代方角专辑卡片（196x196，圆角 24，设计稿核心视觉） ===== */
-    s_album_card = lv_obj_create(s_page);
-    lv_obj_remove_style_all(s_album_card);
-    lv_obj_clear_flag(s_album_card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(s_album_card, 196, 196);
-    lv_obj_set_style_radius(s_album_card, 24, 0);
-    /* 采用高保真现代深蓝紫微渐变底板 */
-    lv_obj_set_style_bg_color(s_album_card, lv_color_hex(0x22354E), 0);
-    lv_obj_set_style_bg_grad_color(s_album_card, lv_color_hex(0x131A26), 0);
-    lv_obj_set_style_bg_grad_dir(s_album_card, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(s_album_card, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_album_card, 1, 0);
-    lv_obj_set_style_border_color(s_album_card, lv_color_hex(0x354D6E), 0);
-    lv_obj_set_style_pad_all(s_album_card, 0, 0);
-    lv_obj_set_style_clip_corner(s_album_card, true, 0);
-    lv_obj_align(s_album_card, LV_ALIGN_TOP_MID, 0, 36);
-
-    /* 卡片内同心圆环（对应原型设计稿 .album-art-card 内的 126px 精密圆环） */
-    lv_obj_t *ring = lv_obj_create(s_album_card);
-    lv_obj_remove_style_all(ring);
-    lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(ring, 126, 126);
-    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(ring, 1, 0);
-    lv_obj_set_style_border_color(ring, lv_color_hex(0x405A80), 0);
-    lv_obj_center(ring);
-
-    /* 中心艺术家与专辑大字（设计稿原型 EAGLES / Hotel California；支持中文） */
-    s_card_artist = ui_label_create(s_album_card, "EAGLES", UI_FONT_CJK_M, UI_COL_TEXT);
-    lv_obj_set_style_text_align(s_card_artist, LV_TEXT_ALIGN_CENTER, 0);
-    label_ellipsis(s_card_artist, 120);
-    lv_obj_align(s_card_artist, LV_ALIGN_CENTER, 0, -11);
-
-    s_card_album = ui_label_create(s_album_card, "Hotel California", UI_FONT_CJK_S, UI_COL_TEXT2);
-    lv_obj_set_style_text_align(s_card_album, LV_TEXT_ALIGN_CENTER, 0);
-    label_ellipsis(s_card_album, 120);
-    lv_obj_align(s_card_album, LV_ALIGN_CENTER, 0, 11);
-
-    /* 真实封面层：有内嵌专辑图时直接铺满覆盖 */
-    s_img_cover = lv_img_create(s_album_card);
-    lv_obj_set_size(s_img_cover, 196, 196);
-    lv_obj_set_pos(s_img_cover, 0, 0);
-    lv_obj_add_flag(s_img_cover, LV_OBJ_FLAG_HIDDEN);
+    ui_artwork_create(s_page, (UI_SCR_W - 2 * UI_PAD_X - UI_ART_SIZE) / 2, 36);
 
     /* ===== 3. 曲目信息区（居中） ===== */
-    s_lbl_title = ui_label_create(s_page, "加州旅馆 - Eagles (Live)", UI_FONT_CJK_M, UI_COL_TEXT);
+    s_lbl_title = ui_label_create(s_page, "Night Line", UI_FONT_CJK_M, UI_COL_TEXT);
+    lv_obj_set_height(s_lbl_title, UI_FONT_CJK_M->line_height);
     label_ellipsis(s_lbl_title, UI_SCR_W - UI_PAD_X * 2 - 20);
     lv_obj_set_style_text_align(s_lbl_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_lbl_title, LV_ALIGN_TOP_MID, 0, 252);
@@ -426,8 +314,10 @@ lv_obj_t* ui_view_player_create(void)
     lv_obj_set_style_pad_column(sub_row, 6, 0);
     lv_obj_align_to(sub_row, s_lbl_title, LV_ALIGN_OUT_BOTTOM_MID, 0, 6);
 
-    s_lbl_artist = ui_label_create(sub_row, "Eagles", UI_FONT_CJK_S, UI_COL_TEXT2);
+    s_lbl_artist = ui_label_create(sub_row, "FakePod", UI_FONT_CJK_S, UI_COL_TEXT2);
     lv_obj_set_width(s_lbl_artist, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(s_lbl_artist, 224, 0);
+    lv_obj_set_height(s_lbl_artist, UI_FONT_CJK_S->line_height);
     lv_label_set_long_mode(s_lbl_artist, LV_LABEL_LONG_DOT);
 
     lv_obj_t *dot = lv_obj_create(sub_row);
@@ -439,7 +329,7 @@ lv_obj_t* ui_view_player_create(void)
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(dot, 0, 0);
 
-    s_lbl_rate = ui_label_create(sub_row, "96kHz / 24bit", UI_FONT_CJK_S, UI_COL_TEXT2);
+    s_lbl_rate = ui_label_create(sub_row, "MP3", UI_FONT_SM, UI_COL_TEXT2);
     lv_obj_set_width(s_lbl_rate, LV_SIZE_CONTENT);
     lv_label_set_long_mode(s_lbl_rate, LV_LABEL_LONG_DOT);
 
@@ -450,17 +340,20 @@ lv_obj_t* ui_view_player_create(void)
     lv_obj_add_flag(prog, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(prog, progress_tap_cb, LV_EVENT_CLICKED, NULL);
 
-    s_lbl_time_cur = ui_label_create(s_page, "01:45", UI_FONT_TINY, UI_COL_TEXT2);
+    s_lbl_time_cur = ui_label_create(s_page, "00:00", UI_FONT_TINY, UI_COL_TEXT2);
     label_ellipsis(s_lbl_time_cur, 80);
     lv_obj_align(s_lbl_time_cur, LV_ALIGN_TOP_LEFT, 6, 324);
 
-    s_lbl_time_tot = ui_label_create(s_page, "06:30", UI_FONT_TINY, UI_COL_TEXT2);
+    s_lbl_time_tot = ui_label_create(s_page, "00:16", UI_FONT_TINY, UI_COL_TEXT2);
     label_ellipsis(s_lbl_time_tot, 80);
     lv_obj_set_style_text_align(s_lbl_time_tot, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(s_lbl_time_tot, LV_ALIGN_TOP_RIGHT, -6, 324);
 
     /* ===== 5. 5 键控制区：[随机] [上一曲] [播放/暂停] [下一曲] [循环] ===== */
-    lv_obj_t *ctrl = make_transparent(s_page, 0, 354, UI_SCR_W - UI_PAD_X * 2, 72);
+    lv_obj_t *ctrl = ui_surface_create(s_page, 0, 350, UI_SCR_W - UI_PAD_X * 2, 76, 38);
+    lv_obj_set_style_bg_color(ctrl, UI_COL_TEXT, 0);
+    lv_obj_set_style_bg_opa(ctrl, LV_OPA_10, 0);
+    lv_obj_set_style_pad_hor(ctrl, 18, 0);
     lv_obj_set_flex_flow(ctrl, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(ctrl, LV_FLEX_ALIGN_SPACE_BETWEEN,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -473,10 +366,11 @@ lv_obj_t* ui_view_player_create(void)
     ui_round_button_create(ctrl, 0, 0, 52, &ui_icon_prev, UI_COL_TEXT,
                            UI_COL_PILL, prev_cb, NULL);
 
-    /* 3. 主按键：播放/暂停 (70px，金橙高亮底) */
-    s_btn_play = ui_round_button_create(ctrl, 0, 0, 70, &ui_icon_pause, UI_COL_BG,
+
+    s_btn_play = ui_round_button_create(ctrl, 0, 0, 68, &ui_icon_play, UI_COL_TEXT,
                                         UI_COL_ACCENT, btn_play_click_cb, &s_play_icon);
-    (void)s_btn_play;
+    lv_obj_set_style_bg_opa(s_btn_play, LV_OPA_10, 0);
+    lv_img_set_zoom(s_play_icon, 320);
 
     /* 4. 下一曲 (52px) */
     ui_round_button_create(ctrl, 0, 0, 52, &ui_icon_next, UI_COL_TEXT,
@@ -530,8 +424,15 @@ void ui_view_player_update(void)
     player_status_t st;
     player_get_status(&st);
 
-    /* 1. 播放状态 → 主键图标 */
-    if (s_play_icon) {
+    bool state_changed = s_last_state != (int)st.state;
+    s_last_state = (int)st.state;
+    bool idle = st.state == PLAYER_STATE_STOPPED && !st.current_path[0];
+    if (!state_changed && !s_cover_path[0] && (idle || st.state == PLAYER_STATE_ERROR)) {
+        ui_artwork_update("");
+        return;
+    }
+    const void *icon = st.state == PLAYER_STATE_PLAYING ? &ui_icon_pause : &ui_icon_play;
+    if (s_play_icon && lv_img_get_src(s_play_icon) != icon) {
         lv_img_set_src(s_play_icon,
                        (st.state == PLAYER_STATE_PLAYING) ? &ui_icon_pause : &ui_icon_play);
         lv_obj_center(s_play_icon);
@@ -541,29 +442,15 @@ void ui_view_player_update(void)
                       st.state != PLAYER_STATE_ERROR && st.current_path[0]);
 
     /* 2. 格式徽标 / 曲名 / 副行 */
-    if (has_track) {
+    if (has_track && (state_changed || strcmp(st.current_path, s_cover_path) != 0)) {
         char khz[24];
         fmt_khz(khz, sizeof(khz), st.track_info.fmt.sample_rate);
 
         if (s_lbl_badge) {
-            char badge[48];
-            snprintf(badge, sizeof(badge), "%s %s %dbit",
-                     decoder_type_name(st.track_info.type), khz,
-                     (int)st.track_info.fmt.bits_per_sample);
-            lv_label_set_text(s_lbl_badge, badge);
+            lv_label_set_text(s_lbl_badge, decoder_type_name(st.track_info.type));
         }
 
-        char title[256];
-        track_title(title, sizeof(title), &st);
-        if (s_lbl_title) {
-            lv_label_set_text(s_lbl_title, title[0] ? title : "未知曲目");
-        }
-
-        char artist[128];
-        track_artist(artist, sizeof(artist), &st);
-        if (s_lbl_artist) {
-            lv_label_set_text(s_lbl_artist, artist[0] ? artist : "Eagles");
-        }
+        ui_track_labels(s_lbl_title, s_lbl_artist, st.current_path);
         if (s_lbl_rate) {
             char rate[64];
             snprintf(rate, sizeof(rate), "%s / %dbit", khz,
@@ -571,23 +458,17 @@ void ui_view_player_update(void)
             lv_label_set_text(s_lbl_rate, rate);
         }
 
-        /* 同步更新卡片中央文字（无封面模式下的专辑信息） */
-        if (s_card_artist) {
-            lv_label_set_text(s_card_artist, artist[0] ? artist : "EAGLES");
-        }
-        if (s_card_album) {
-            lv_label_set_text(s_card_album, title[0] ? title : "Hotel California");
-        }
-    } else {
-        if (s_lbl_badge) lv_label_set_text(s_lbl_badge, "无播放");
-        if (s_lbl_title) lv_label_set_text(s_lbl_title, "未在播放");
-        if (s_lbl_artist) lv_label_set_text(s_lbl_artist, "FAKE POD NANO");
-        if (s_lbl_rate)   lv_label_set_text(s_lbl_rate, "Hi-Fi Player");
+    } else if (!has_track && (state_changed || s_cover_path[0])) {
+        const bool failed = st.state == PLAYER_STATE_ERROR;
+        if (s_lbl_badge) lv_label_set_text(s_lbl_badge, failed ? "ERROR" : "Hi-Fi Player");
+        if (s_lbl_title) lv_label_set_text(s_lbl_title, failed ? "播放失败" : idle ? "Night Line" : "未在播放");
+        if (s_lbl_artist) lv_label_set_text(s_lbl_artist, idle ? "FakePod" : "FAKE POD NANO");
+        if (s_lbl_rate)   lv_label_set_text(s_lbl_rate, idle ? "MP3" : "CS43131");
     }
 
     /* 3. 进度条 + 已播/总时长 */
-    uint32_t total = st.total_time_sec;
-    uint32_t cur   = st.current_time_sec;
+    uint32_t total = has_track ? st.total_time_sec : (idle ? 16 : 0);
+    uint32_t cur   = has_track ? st.current_time_sec : 0;
     int pct = total ? (int)((uint64_t)cur * 100u / total) : 0;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
@@ -599,36 +480,13 @@ void ui_view_player_update(void)
     char tbuf[16];
     snprintf(tbuf, sizeof(tbuf), "%02lu:%02lu",
              (unsigned long)(cur / 60u), (unsigned long)(cur % 60u));
-    if (s_lbl_time_cur) lv_label_set_text(s_lbl_time_cur, tbuf);
+    if (s_lbl_time_cur && strcmp(lv_label_get_text(s_lbl_time_cur), tbuf)) lv_label_set_text(s_lbl_time_cur, tbuf);
 
     snprintf(tbuf, sizeof(tbuf), "%02lu:%02lu",
              (unsigned long)(total / 60u), (unsigned long)(total % 60u));
-    if (s_lbl_time_tot) lv_label_set_text(s_lbl_time_tot, tbuf);
+    if (s_lbl_time_tot && strcmp(lv_label_get_text(s_lbl_time_tot), tbuf)) lv_label_set_text(s_lbl_time_tot, tbuf);
 
-    /* 4. 专辑封面检测（有内嵌图则覆盖卡片） */
-    if (has_track) {
-        if (strcmp(st.current_path, s_cover_path) != 0) {
-            snprintf(s_cover_path, sizeof(s_cover_path), "%s", st.current_path);
-            lv_img_dsc_t dsc;
-            if (album_art_get(st.current_path, &dsc)) {
-                s_cover_dsc = dsc;
-                if (s_img_cover) {
-                    lv_img_set_src(s_img_cover, &s_cover_dsc);
-                    lv_obj_center(s_img_cover);
-                    lv_obj_clear_flag(s_img_cover, LV_OBJ_FLAG_HIDDEN);
-                }
-            } else {
-                if (s_img_cover) {
-                    lv_img_set_src(s_img_cover, NULL);
-                    lv_obj_add_flag(s_img_cover, LV_OBJ_FLAG_HIDDEN);
-                }
-            }
-        }
-    } else {
-        if (s_img_cover) {
-            lv_img_set_src(s_img_cover, NULL);
-            lv_obj_add_flag(s_img_cover, LV_OBJ_FLAG_HIDDEN);
-        }
-        s_cover_path[0] = '\0';
-    }
+    const char *path = has_track ? st.current_path : "";
+    if (strcmp(path, s_cover_path)) snprintf(s_cover_path, sizeof(s_cover_path), "%s", path);
+    ui_artwork_update(path);
 }

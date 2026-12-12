@@ -12,7 +12,6 @@
 #include "audio_pipeline.h"
 #include "imu_service.h"
 #include "usb_uac_service.h"
-#include "album_art.h"
 #include "sd_library.h"
 #include "dac_cs43131.h"
 #include "sim_sample_data.h"
@@ -50,7 +49,7 @@ static void init_player_state()
     const char *v = getenv("SIM_PLAYER_STATE");
     if (v && *v) {
         if (!strcmp(v, "paused"))       s_state = PLAYER_STATE_PAUSED;
-        else if (!strcmp(v, "stopped")) s_state = PLAYER_STATE_STOPPED;
+        else if (!strcmp(v, "stopped") || !strcmp(v, "idle")) s_state = PLAYER_STATE_STOPPED;
         else                            s_state = PLAYER_STATE_PLAYING;
     }
     const char *vol = getenv("SIM_VOLUME");
@@ -86,7 +85,13 @@ extern "C" void player_get_status(player_status_t *out)
     init_player_state();
     memset(out, 0, sizeof(*out));
     out->state = s_state;
-    snprintf(out->current_path, sizeof(out->current_path), "%s", SIM_TRACK_PATH);
+    const char *state = getenv("SIM_PLAYER_STATE");
+    if (state && !strcmp(state, "idle")) {
+        out->volume = s_player_volume;
+        return;
+    }
+    const char *track = getenv("SIM_AUDIO_PATH");
+    snprintf(out->current_path, sizeof(out->current_path), "%s", track && *track ? track : SIM_TRACK_PATH);
 
     out->track_info.type = DECODER_TYPE_FLAC;
     out->track_info.fmt.sample_rate = (uint32_t)SIM_TRACK_KHZ * 1000u;
@@ -149,14 +154,6 @@ extern "C" esp_err_t audio_pipeline_set_mute(bool mute) { s_mute = mute; return 
 extern "C" esp_err_t audio_pipeline_set_eq(int preset) { s_eq = preset; return ESP_OK; }
 extern "C" int audio_pipeline_get_eq(void) { return s_eq; }
 
-extern "C" esp_err_t audio_pipeline_play_test_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct)
-{
-    (void)freq_hz; (void)ms; (void)volume_pct;
-    fprintf(stderr, "[sim] audio_pipeline_play_test_tone(%lu Hz, %lu ms) - silent on host\n",
-            (unsigned long)freq_hz, (unsigned long)ms);
-    return ESP_OK;
-}
-
 /* --------------------------------------------------------------- imu service */
 static bool s_imu_enabled = true;
 
@@ -178,15 +175,6 @@ extern "C" uint32_t usb_uac_get_current_sample_rate(void)
 {
     return (uac_active() || s_uac_started) ? (uint32_t)SIM_UAC_SAMPLE_RATE : 0;
 }
-
-/* --------------------------------------------------------------- album art */
-extern "C" bool album_art_get(const char *path, lv_img_dsc_t *out_dsc)
-{
-    (void)path; (void)out_dsc;
-    return false; /* no embedded cover -> the view falls back to its vinyl/disc art */
-}
-
-extern "C" void album_art_release(void) {}
 
 /* --------------------------------------------------------------- sd library */
 extern "C" esp_err_t sd_library_mount(void) { return ESP_OK; }

@@ -54,9 +54,9 @@ endforeach()
 # whole src/ tree can be compiled; disabling options in lv_conf.h makes the
 # corresponding files compile to nothing.
 file(GLOB_RECURSE LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_DIR}/src/*.c")
-# 3rd-party libs (png/jpg/gif/freetype/...) are all disabled in lv_conf.h and
-# would only produce empty objects — skip them to keep the build fast.
 list(FILTER LVGL_SOURCES EXCLUDE REGEX "/src/extra/libs/")
+list(APPEND LVGL_SOURCES "${LVGL_DIR}/src/extra/libs/png/lodepng.c"
+                        "${LVGL_DIR}/src/extra/libs/png/lv_png.c")
 list(FILTER LVGL_SOURCES EXCLUDE REGEX "/src/draw/(nxp|arm2d|stm32_dma2d|swm341_dma2d|sdl)/")
 
 # ------------------------------------------------------------------ UI sources
@@ -157,6 +157,8 @@ add_executable(sim_preview
     "${SIM_DIR}/main.cpp"
     "${ABOUT_ADAPTER}"
     ${STUB_SOURCES}
+    "${MAIN_DIR}/services/album_art.cpp"
+    "${MAIN_DIR}/third_party/tjpgd/tjpgd.c"
     ${UI_SOURCES}
     ${FONT_SOURCES}
     ${LVGL_SOURCES}

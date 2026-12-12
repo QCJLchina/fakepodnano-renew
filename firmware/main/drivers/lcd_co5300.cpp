@@ -13,8 +13,6 @@
  * 本文件除面板初始化外，还负责【刷新同步】：
  *   1) DMA 完成同步 —— 提交一块像素后等它真正传完，再让 LVGL 复用该缓冲区。
  *      这是 IDF 文档对 color 缓冲区的生命周期要求（复用时刻在 on_color_trans_done 之后）；
- *      当前 PSRAM 缓冲走内部 bounce buffer 拷贝，提前复用只是"侥幸安全"，
- *      换成内部 DMA 内存或打开 psram_dma_direct 就会变成真竞态。
  *   2) TE 同步（可选）—— 每个刷新周期第一块数据写 GRAM 之前等面板 vblank 上升沿，
  *      把写显存的时刻放进消隐期，这才是消除横向撕裂的关键。
  *      面板若不出 TE 脉冲（0x35=00 不保证输出），连续超时后自动降级为自由运行。
@@ -81,17 +79,8 @@ static bool s_te_sync_on = (LCD_TE_SYNC_ENABLE != 0);
 static bool s_te_isr_installed = false;
 static uint32_t s_te_timeout_cnt = 0;
 
-/* 上一次等待超时、仍未确认完成的传输 */
 static bool s_trans_pending = false;
 
-/* DMA 完成回调：每提交完一块颜色数据，硬件传完后进这里（ISR 上下文）
- *
- * 注意两点（IDF 5.5 源码核实）：
- *  1) SPI 版 esp_lcd_panel_io 会【忽略】本回调的返回值（i80 才会用它触发 yield），
- *     所以这里返回 hp_task_woken 只是语义正确，实际不会有 portYIELD 效果；
- *     被唤醒的任务最迟在下一个 tick 运行（本项目 FREERTOS_HZ=1000，即 ≤1ms）。
- *  2) 本回调必须留在 IRAM：项目开了 CONFIG_SPI_MASTER_ISR_IN_IRAM，
- *     SPI 的 post_cb 可能在 cache 关闭时被调用，里面不能调任何非 IRAM 函数。 */
 static bool IRAM_ATTR lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t io,
                                               esp_lcd_panel_io_event_data_t *edata,
                                               void *user_ctx)
@@ -104,7 +93,8 @@ static bool IRAM_ATTR lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t io,
     if (s_trans_done_sem) {
         xSemaphoreGiveFromISR(s_trans_done_sem, &hp_task_woken);
     }
-    return (hp_task_woken == pdTRUE);
+    if (hp_task_woken) portYIELD_FROM_ISR();
+    return hp_task_woken == pdTRUE;
 }
 
 /* TE 上升沿中断：面板每帧消隐期给一个脉冲 */
@@ -221,7 +211,8 @@ esp_err_t lcd_init(esp_lcd_panel_handle_t *ret_panel,
      * 表现为系统还活着（IMU/心跳正常）但 UI 永久卡住。
      * 内部 RAM 不够的问题改由「LVGL 帧缓冲放内部 DMA RAM」解决（见 ui_manager.cpp），
      * 这样驱动直接 DMA、完全不做临时 bounce 分配。 */
-    io_cfg.flags.psram_dma_direct = 0;
+    /* 本工程使用标准 ESP-IDF 5.5.3，esp_lcd_panel_io_spi_config_t 没有该字段；
+     * 上游自定义分支才带 psram_dma_direct，这里等价于保持默认（关闭）。 */
 
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_SPI_HOST,
                                                  &io_cfg, &io_handle),
@@ -280,41 +271,32 @@ esp_err_t lcd_init(esp_lcd_panel_handle_t *ret_panel,
 /* ---------------------------------------------------------------
  * 刷新同步
  * --------------------------------------------------------------- */
+esp_err_t lcd_submit_bitmap(int x_start, int y_start, int x_end, int y_end,
+                            const void *color_data)
+{
+    if (!s_panel || !s_trans_done_sem || s_trans_pending) return ESP_ERR_INVALID_STATE;
+    esp_err_t result = esp_lcd_panel_draw_bitmap(s_panel, x_start, y_start, x_end, y_end, color_data);
+    s_trans_pending = result == ESP_OK;
+    return result;
+}
+
+esp_err_t lcd_wait_bitmap(uint32_t timeout_ms)
+{
+    if (!s_trans_pending) return ESP_OK;
+    if (xSemaphoreTake(s_trans_done_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_trans_pending = false;
+    return ESP_OK;
+}
+
 esp_err_t lcd_draw_bitmap_sync(int x_start, int y_start, int x_end, int y_end,
                                const void *color_data, uint32_t timeout_ms)
 {
-    if (!s_panel || !s_trans_done_sem) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    /* 上一次超时遗留的传输可能还没结束：先把它真正的完成信号吃掉，
-     * 否则它会冒充「本次传输完成」，让下面的等待瞬间返回（假成功）。
-     * 注意 tx_param(CASET) 内部会 portMAX_DELAY 排空在途事务，
-     * 因此这里等不到就说明总线真的卡住了，跳过本次刷新更安全。 */
-    if (s_trans_pending) {
-        if (xSemaphoreTake(s_trans_done_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
-            ESP_LOGE(TAG, "上一次传输仍未完成，跳过本次刷新");
-            return ESP_ERR_TIMEOUT;
-        }
-        s_trans_pending = false;
-    }
-
-    /* 丢掉更早的残留信号，避免把"上一块传完"误当成本次完成 */
-    while (xSemaphoreTake(s_trans_done_sem, 0) == pdTRUE) {
-    }
-
-    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x_start, y_start, x_end, y_end, color_data);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "draw_bitmap 提交失败: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    if (xSemaphoreTake(s_trans_done_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
-        s_trans_pending = true;
-        ESP_LOGW(TAG, "等待 DMA 完成超时 (%u ms)", (unsigned)timeout_ms);
-        return ESP_ERR_TIMEOUT;
-    }
-    return ESP_OK;
+    ESP_RETURN_ON_ERROR(lcd_wait_bitmap(timeout_ms), TAG, "previous DMA pending");
+    ESP_RETURN_ON_ERROR(lcd_submit_bitmap(x_start, y_start, x_end, y_end, color_data),
+                        TAG, "draw_bitmap failed");
+    return lcd_wait_bitmap(timeout_ms);
 }
 
 esp_err_t lcd_wait_te(uint32_t timeout_ms)
@@ -436,8 +418,8 @@ esp_err_t lcd_show_test_pattern(esp_lcd_panel_handle_t panel)
     }
 
     /* 分带提交：整屏一次 draw_bitmap 会被拆成 13 个 SPI 事务（每块 ≤32KB）。
-     * 现已打开 flags.psram_dma_direct，DMA 直接用 PSRAM 缓冲、不再申请内部
-     * bounce buffer；这里仍按 46 行一条带提交，和 LVGL 分带刷新保持一致。 */
+     * 标准 ESP-IDF 的 PSRAM 缓冲仍走内部 bounce buffer 拷贝，本函数按 46 行一条带
+     * 提交，和 LVGL 分带刷新保持一致。 */
     const int BAND_LINES = 46;
     esp_err_t err = ESP_OK;
     for (int y = 0; y < H && err == ESP_OK; y += BAND_LINES) {
@@ -445,6 +427,7 @@ esp_err_t lcd_show_test_pattern(esp_lcd_panel_handle_t panel)
         err = lcd_draw_bitmap_sync(0, y, W, y_end, buf + (size_t)y * W, 500);
     }
 
+    if (err == ESP_ERR_TIMEOUT) ESP_ERROR_CHECK(lcd_wait_bitmap(1000));
     heap_caps_free(buf);
     ESP_LOGI(TAG, "测试图案绘制%s", (err == ESP_OK) ? "完成" : "失败");
     return err;
