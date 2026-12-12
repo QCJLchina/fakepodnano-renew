@@ -10,7 +10,7 @@
 static lv_img_dsc_t backdrop;
 static lv_img_dsc_t sleeve;
 static lv_img_dsc_t header;
-static char current_path[256];
+static char current_path[PLAYER_PATH_SIZE];
 
 static lv_color_t pixel(int r, int g, int b, int x, int y)
 {

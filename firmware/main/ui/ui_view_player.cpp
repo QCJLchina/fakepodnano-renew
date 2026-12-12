@@ -39,7 +39,7 @@ static lv_obj_t *s_img_repeat   = NULL;
 static bool s_shuffle_on = false;
 static int  s_repeat_mode = 0;  /* 0: 列表循环 (All), 1: 单曲循环 (1), 2: 顺序播放 (Off) */
 
-static char s_cover_path[256] = {0};
+static char s_cover_path[PLAYER_PATH_SIZE] = {0};
 
 /* 居中弹出式 HUD 胶囊（用于手势音量调节与播放模式切换提示） */
 static lv_obj_t *s_hud          = NULL;
@@ -210,7 +210,7 @@ static void repeat_click_cb(lv_event_t *e)
     update_mode_buttons();
 }
 
-static void volume_step(int delta)
+void ui_player_volume_step(int delta)
 {
     player_status_t st;
     player_get_status(&st);
@@ -218,28 +218,68 @@ static void volume_step(int delta)
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     if (player_set_volume((uint8_t)v) != ESP_OK) return;
+    if (ui_get_current_view() != UI_VIEW_PLAYER) return;
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%d%%", v);
     hud_show(&ui_icon_volume, buf, UI_COL_ACCENT);
 }
 
-/* 播放页全屏手势：上下滑调音量（中央弹 HUD）、左右滑切曲 */
-static void player_gesture_cb(lv_event_t *e)
+/* 手势只由封面所在的透明触控区接收。按下后即锁定目标，越界就取消，
+ * 松手才执行，避免跨过进度条或按钮时既切歌又点击。 */
+static void player_swipe_cb(lv_event_t *e)
 {
-    (void)e;
+    static lv_point_t start;
+    static uint32_t started;
+    static bool active;
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED) return;
     lv_indev_t *indev = lv_indev_get_act();
     if (!indev) return;
-    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
-    if (dir == LV_DIR_TOP) {
-        volume_step(+5);
-    } else if (dir == LV_DIR_BOTTOM) {
-        volume_step(-5);
-    } else if (dir == LV_DIR_LEFT) {
-        player_next();
-    } else if (dir == LV_DIR_RIGHT) {
-        player_prev();
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (code == LV_EVENT_PRESSED) {
+        start = p;
+        started = lv_tick_get();
+        active = true;
+        return;
     }
+    if (!active) return;
+    lv_area_t bounds;
+    lv_obj_get_coords(lv_event_get_current_target(e), &bounds);
+    if (p.x < bounds.x1 || p.x > bounds.x2 || p.y < bounds.y1 || p.y > bounds.y2 ||
+        lv_tick_elaps(started) > 900) active = false;
+    if (!active || code != LV_EVENT_RELEASED) return;
+    active = false;
+    int dx = p.x - start.x, dy = p.y - start.y;
+    int ax = LV_ABS(dx), ay = LV_ABS(dy);
+    if (ay >= 46 && ay * 2 >= ax * 3) ui_player_volume_step(dy < 0 ? +5 : -5);
+    else if (ax >= 54 && ax * 2 >= ay * 3) {
+        if (dx < 0) player_next();
+        else player_prev();
+    }
+}
+
+/* 按钮只接受轻点。进度条允许水平拖动，纵向偏移过大时取消定位。 */
+static void guard_drag_cb(lv_event_t *e)
+{
+    static lv_point_t start;
+    lv_indev_t *indev = lv_indev_get_act();
+    if (!indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) start = p;
+    else if (LV_ABS(p.y - start.y) > 14 ||
+             (!lv_event_get_user_data(e) && LV_ABS(p.x - start.x) > 14)) {
+        lv_indev_wait_release(indev);
+    }
+}
+
+static void guard_control(lv_obj_t *obj, bool seek = false)
+{
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(obj, guard_drag_cb, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(obj, guard_drag_cb, LV_EVENT_PRESSING, seek ? obj : nullptr);
 }
 
 static void progress_tap_cb(lv_event_t *e)
@@ -290,6 +330,7 @@ lv_obj_t* ui_view_player_create(void)
     ui_label_create(pill, "桌面", UI_FONT_CJK_S, UI_COL_ACCENT);
     lv_obj_add_flag(pill, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(pill, btn_home_click_cb, LV_EVENT_CLICKED, NULL);
+    guard_control(pill);
     lv_obj_align(pill, LV_ALIGN_LEFT_MID, 0, 0);
 
     lv_obj_t *badge = ui_badge_create(hdr, 0, 0, "Hi-Fi Player",
@@ -299,6 +340,9 @@ lv_obj_t* ui_view_player_create(void)
     if (s_lbl_badge) lv_label_set_long_mode(s_lbl_badge, LV_LABEL_LONG_DOT);
 
     ui_artwork_create(s_page, (UI_SCR_W - 2 * UI_PAD_X - UI_ART_SIZE) / 2, 36);
+    lv_obj_t *swipe = make_transparent(s_page, 0, 36, UI_SCR_W - 2 * UI_PAD_X, UI_ART_SIZE);
+    lv_obj_add_flag(swipe, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(swipe, player_swipe_cb, LV_EVENT_ALL, nullptr);
 
     /* ===== 3. 曲目信息区（居中） ===== */
     s_lbl_title = ui_label_create(s_page, "Night Line", UI_FONT_CJK_M, UI_COL_TEXT);
@@ -339,6 +383,7 @@ lv_obj_t* ui_view_player_create(void)
                                         &s_prog_fill, &s_prog_knob);
     lv_obj_add_flag(prog, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(prog, progress_tap_cb, LV_EVENT_CLICKED, NULL);
+    guard_control(prog, true);
 
     s_lbl_time_cur = ui_label_create(s_page, "00:00", UI_FONT_TINY, UI_COL_TEXT2);
     label_ellipsis(s_lbl_time_cur, 80);
@@ -379,6 +424,8 @@ lv_obj_t* ui_view_player_create(void)
     /* 5. 循环播放键 (42px) */
     s_btn_repeat = ui_round_button_create(ctrl, 0, 0, 42, &ui_icon_repeat, UI_COL_ACCENT,
                                           UI_COL_ACCENT_SOFT, repeat_click_cb, &s_img_repeat);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(ctrl); ++i)
+        guard_control(lv_obj_get_child(ctrl, i));
 
     update_mode_buttons();
 
@@ -406,9 +453,6 @@ lv_obj_t* ui_view_player_create(void)
     label_ellipsis(s_lbl_hud, 120);
     lv_obj_set_style_text_align(s_lbl_hud, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* ===== 7. 手势与底部手势条 ===== */
-    lv_obj_add_event_cb(s_page, player_gesture_cb, LV_EVENT_GESTURE, NULL);
-    lv_obj_add_event_cb(s_screen, player_gesture_cb, LV_EVENT_GESTURE, NULL);
     ui_gesture_hint_create(s_screen);
 
     return s_screen;

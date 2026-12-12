@@ -14,6 +14,7 @@ set(MAIN_SRCS
          "audio/decoder_dsd.cpp"
          "audio/decoder_aac.cpp"
          "services/player_service.cpp"
+         "services/music_order.cpp"
          "services/sd_library.cpp"
          "services/ble_time_sync.cpp"
          "services/button_service.cpp"
@@ -34,6 +35,7 @@ set(MAIN_SRCS
          "ui/ui_icons.c"
          "ui/fonts/ui_font_cjk_16.c"
          "ui/fonts/ui_font_cjk_20.c"
+         "ui/fonts/ui_font_fallback.c"
 )
 
 if(CONFIG_FAKEPOD_USB_MSC_MODE)
@@ -43,7 +45,7 @@ endif()
 
 idf_component_register(
     SRCS ${MAIN_SRCS}
-    EMBED_FILES "audio/NightLine.mp3"
+    EMBED_FILES "audio/NightLine.mp3" "ui/fonts/cjk_bitmap.bin"
     INCLUDE_DIRS "."
                  "board"
                  "drivers"

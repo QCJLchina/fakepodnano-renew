@@ -69,6 +69,7 @@ def run_conv(font_path, size, out_c, symbols):
         "--bpp", "4",
         "--format", "lvgl",
         "--lv-include", "lvgl.h",
+        "--lv-fallback", f"ui_font_fallback_{size}",
         "--no-compress",
         "--no-kerning",
         "--symbols", symbols,

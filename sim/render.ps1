@@ -217,7 +217,8 @@ if ($Before) {
     $sources = @()
     $sources += Get-ChildItem -LiteralPath (Join-Path $root 'firmware\main\ui') -Filter 'ui_view_*.cpp' -File -ErrorAction SilentlyContinue
     foreach ($extra in @('ui_theme.cpp', 'ui_icons.c', 'ui_theme.h', 'ui_fonts.h', 'ui_icons.h',
-                         'ui_manager.h', 'fonts\ui_font_cjk_16.c', 'fonts\ui_font_cjk_20.c')) {
+                         'ui_manager.h', 'fonts\ui_font_cjk_16.c', 'fonts\ui_font_cjk_20.c',
+                         'fonts\ui_font_fallback.c', 'fonts\cjk_bitmap.bin')) {
         $p = Join-Path (Join-Path $root 'firmware\main\ui') $extra
         if (Test-Path -LiteralPath $p) { $sources += Get-Item -LiteralPath $p }
     }

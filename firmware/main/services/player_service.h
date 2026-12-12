@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define PLAYER_PATH_SIZE 512
 #define PLAYER_DEMO_PATH "builtin:/Night Line - FakePod.mp3"
 
 #ifdef __cplusplus
@@ -36,7 +37,7 @@ typedef enum {
 
 typedef struct {
     player_state_t state;
-    char current_path[256];
+    char current_path[PLAYER_PATH_SIZE];
     audio_track_info_t track_info;
     uint32_t current_time_sec;
     uint32_t total_time_sec;

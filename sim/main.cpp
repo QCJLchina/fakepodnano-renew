@@ -30,6 +30,8 @@
 #include "ui_view_uac.h"
 #include "ui_view_usbmode.h"
 
+void sim_check_input(const char *view_name);
+
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -320,6 +322,8 @@ int main(int argc, char **argv)
     } else if (view && view->update) {
         view->update();
     }
+
+    if (getenv("SIM_INPUT_TEST")) sim_check_input(view_name);
 
     /* Force one final full redraw so the dumped frame is the settled layout. */
     lv_obj_invalidate(lv_scr_act());

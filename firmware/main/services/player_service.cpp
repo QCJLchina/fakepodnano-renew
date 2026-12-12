@@ -9,8 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <ctype.h>
-#include <strings.h>
+#include "music_order.h"
 #include <dirent.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -50,7 +49,7 @@ static bool s_req_new_track = false;
 static bool s_req_seek = false;
 static uint32_t s_seek_sec = 0;
 static bool s_output_held = false;
-static char s_next_path[256] = {0};
+static char s_next_path[PLAYER_PATH_SIZE] = {0};
 
 static void player_release_output(void)
 {
@@ -271,6 +270,7 @@ esp_err_t player_service_init(void)
 esp_err_t player_play(const char *filepath)
 {
     if (!filepath || !s_task_handle) return ESP_ERR_INVALID_ARG;
+    if (strlen(filepath) >= sizeof(s_next_path)) return ESP_ERR_INVALID_SIZE;
 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     snprintf(s_next_path, sizeof(s_next_path), "%s", filepath);
@@ -283,88 +283,59 @@ esp_err_t player_play(const char *filepath)
 /* ---------------------------------------------------------------
  * 上一首 / 下一首：扫描当前曲目所在目录内的可播放文件，循环切换
  * --------------------------------------------------------------- */
-static bool svc_name_playable(const char *name)
-{
-    const char *ext = strrchr(name, '.');
-    if (!ext) return false;
-    char e[8];
-    size_t n = strlen(ext);
-    if (n >= sizeof(e)) return false;
-    for (size_t i = 0; i <= n; i++) e[i] = (char)tolower((unsigned char)ext[i]);
-    return !strcmp(e, ".wav") || !strcmp(e, ".flac") ||
-           !strcmp(e, ".mp3") || !strcmp(e, ".aac") || !strcmp(e, ".m4a") ||
-           !strcmp(e, ".dsf") || !strcmp(e, ".dsd");
-}
-
-static int svc_name_cmp(const void *a, const void *b)
-{
-    return strcasecmp((const char *)a, (const char *)b);
-}
-
+/* 单次扫描保留相邻曲目和循环边界。内存固定，文件名不再缩到 127 字节。 */
 static esp_err_t play_sibling(int step)
 {
     if (!s_task_handle) return ESP_ERR_INVALID_STATE;
-
-    char cur[256];
+    struct Search {
+        char path[PLAYER_PATH_SIZE];
+        char best[sizeof(dirent::d_name)];
+        char wrap[sizeof(dirent::d_name)];
+    };
+    Search *s = (Search *)heap_caps_calloc(1, sizeof(Search), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s) return ESP_ERR_NO_MEM;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
-    snprintf(cur, sizeof(cur), "%s", s_status.current_path);
+    memcpy(s->path, s_status.current_path, sizeof(s->path));
     xSemaphoreGive(s_mutex);
-    if (cur[0] == '\0') return ESP_ERR_INVALID_STATE;
-
-    const char *slash = strrchr(cur, '/');
-    if (!slash) return ESP_ERR_INVALID_STATE;
-    char dir[256];
-    size_t dl = (size_t)(slash - cur);
-    if (dl == 0 || dl >= sizeof(dir)) return ESP_ERR_INVALID_STATE;
-    memcpy(dir, cur, dl);
-    dir[dl] = '\0';
+    char *slash = strrchr(s->path, '/');
+    if (!slash || slash == s->path) {
+        free(s);
+        return ESP_ERR_INVALID_STATE;
+    }
+    *slash = '\0';
     const char *base = slash + 1;
-
-    DIR *dp = opendir(dir);
-    if (!dp) return ESP_FAIL;
-
-    const int max_tracks = 200;
-    const int name_len = 128;
-    char *names = (char *)malloc((size_t)max_tracks * name_len);
-    if (!names) {
-        closedir(dp);
-        return ESP_ERR_NO_MEM;
+    DIR *dp = opendir(s->path);
+    if (!dp) {
+        free(s);
+        return ESP_FAIL;
     }
 
-    int count = 0;
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL && count < max_tracks) {
-        if (ent->d_name[0] == '.') continue;
-        if (!svc_name_playable(ent->d_name)) continue;
-        size_t nl = strnlen(ent->d_name, (size_t)name_len - 1);
-        memcpy(names + count * name_len, ent->d_name, nl);
-        names[count * name_len + nl] = '\0';
-        count++;
+    const bool shuffle = s_play_mode == PLAY_MODE_SHUFFLE;
+    unsigned alternatives = 0;
+    size_t space = sizeof(s->path) - (base - s->path);
+    while (dirent *entry = readdir(dp)) {
+        const char *name = entry->d_name;
+        if (entry->d_type == DT_DIR || !music_playable(name) || strlen(name) >= space) continue;
+        int cmp = music_compare_names(name, base);
+        if (shuffle) {
+            // 蓄水池抽样：排除当前曲目，只有一首时允许重播。
+            if (!cmp) strcpy(s->wrap, name);
+            else if ((unsigned)rand() % ++alternatives == 0) strcpy(s->best, name);
+        } else {
+            if (!s->wrap[0] || step * music_compare_names(name, s->wrap) < 0) strcpy(s->wrap, name);
+            if (step * cmp > 0 && (!s->best[0] || step * music_compare_names(name, s->best) < 0))
+                strcpy(s->best, name);
+        }
     }
     closedir(dp);
-
+    const char *chosen = s->best[0] ? s->best : s->wrap;
     esp_err_t ret = ESP_ERR_NOT_FOUND;
-    if (count > 0) {
-        qsort(names, (size_t)count, name_len, svc_name_cmp);
-        int idx = -1;
-        for (int i = 0; i < count; i++) {
-            if (!strcmp(names + i * name_len, base)) { idx = i; break; }
-        }
-        if (idx < 0) idx = 0;
-        int ni = 0;
-        if (s_play_mode == PLAY_MODE_SHUFFLE && count > 1) {
-            int r = rand() % count;
-            if (r == idx) r = (r + 1) % count;
-            ni = r;
-        } else {
-            ni = (idx + step + count) % count;
-        }
-        char full[512];
-        snprintf(full, sizeof(full), "%s/%s", dir, names + ni * name_len);
-        ret = player_play(full);
+    if (*chosen) {
+        *slash = '/';
+        strcpy(slash + 1, chosen);
+        ret = player_play(s->path);
     }
-
-    free(names);
+    free(s);
     return ret;
 }
 

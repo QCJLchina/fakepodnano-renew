@@ -12,6 +12,7 @@ extern "C" {
 
 lv_obj_t* ui_view_player_create(void);
 void ui_view_player_update(void);
+void ui_player_volume_step(int delta);
 
 #ifdef __cplusplus
 }

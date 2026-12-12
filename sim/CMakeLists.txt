@@ -78,7 +78,7 @@ endif()
 # data; /bigobj is required. They are optional so the harness still builds if a
 # teammate moves them.
 set(FONT_SOURCES "")
-foreach(f IN ITEMS ui_font_cjk_16.c ui_font_cjk_20.c)
+foreach(f IN ITEMS ui_font_cjk_16.c ui_font_cjk_20.c ui_font_fallback.c)
     if(EXISTS "${UI_FONT_DIR}/${f}")
         list(APPEND FONT_SOURCES "${UI_FONT_DIR}/${f}")
     endif()
@@ -158,6 +158,7 @@ add_executable(sim_preview
     "${ABOUT_ADAPTER}"
     ${STUB_SOURCES}
     "${MAIN_DIR}/services/album_art.cpp"
+    "${MAIN_DIR}/services/music_order.cpp"
     "${MAIN_DIR}/third_party/tjpgd/tjpgd.c"
     ${UI_SOURCES}
     ${FONT_SOURCES}
@@ -182,6 +183,7 @@ target_include_directories(sim_preview PRIVATE
 )
 
 target_compile_definitions(sim_preview PRIVATE
+    UI_CJK_BITMAP_PATH="${UI_FONT_DIR}/cjk_bitmap.bin"
     LV_CONF_INCLUDE_SIMPLE     # pick up sim/lv_conf.h
     LV_KCONFIG_IGNORE          # do not include the ESP-IDF Kconfig shim
     _CRT_SECURE_NO_WARNINGS

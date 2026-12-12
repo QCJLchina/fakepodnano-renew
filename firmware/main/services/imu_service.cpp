@@ -122,7 +122,12 @@ static void imu_task(void *arg)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(20));   /* 50Hz */
 
-        if (!s_enabled) continue;   /* 用户在设置里关闭手势识别 */
+        if (!s_enabled || !ui_display_is_on()) {
+            tap_count = 0;
+            tilt_dir = 0;
+            s_tilt_armed = false;
+            continue;
+        }
 
         uint8_t raw[6] = {0};
         if (qmi_read(QMI_AX_L, raw, sizeof(raw)) != ESP_OK) continue;
