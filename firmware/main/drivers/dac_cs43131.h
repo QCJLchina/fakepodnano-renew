@@ -30,33 +30,25 @@ extern "C" {
 #define AUDIO_BITS_DEFAULT          32
 #define AUDIO_CHANNELS_DEFAULT      2
 
-/**
- * @brief 输出链路的槽位宽（bit）。
- *
- * 这是「I2S 槽宽」与「CS43131 ASP 位宽」的**唯一来源**：
- *   - I2S 必须按该宽度配置（32bit 槽 / Philips）
- *   - CS43131 的 ASP 常量（SAMPLE_BITS=0x04、CH1=0x07、CH2=0x0F、LCPR=0x3F）
- *     与之对应，改动任意一侧都会导致「有波形但只有底噪」。
- * 本板实测只有 32bit 槽可出声，故固定为 32，不做运行期切换。
- */
+/** PCM 和 DoP 都使用 32 位槽，DoP 数据占高 24 位。 */
 #define AUDIO_OUTPUT_SLOT_BITS      32
 
 /** @brief 开机一次性初始化：硬件复位 + 地址探测 + DevId 校验（不开耳放/音频通路） */
 esp_err_t cs43131_init(i2c_master_bus_handle_t i2c_bus);
 
-/**
- * @brief 启动播放链路（幂等）：晶振起振 → 切 24.576MHz 直连时钟 → 32bit ASP
- *        → 耳放 pop-free 上电（PCM 仍保持静音）。采样率切换时重入即可。
- */
-esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sample_rate);
+/** @brief 检查 ASP 支持的 PCM 采样率或 DoP 载波采样率。 */
+bool cs43131_rate_supported(uint32_t sample_rate);
 
-/** @brief 解除 PCM 静音（0x090003 ← 0xEC） */
+/** @brief 启动或切换播放链路，保持静音直到上层准备好数据。 */
+esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sample_rate, bool dop);
+
+/** @brief 解除当前通路静音 */
 esp_err_t cs43131_release_mute(void);
 
-/** @brief 设置音量 0~100（映射为 PCM 数字衰减，唯一音量入口） */
+/** @brief 设置音量 0~100（映射为数字衰减，唯一音量入口） */
 esp_err_t cs43131_set_volume(i2c_master_bus_handle_t i2c_bus, uint8_t volume);
 
-/** @brief 静音控制（唯一允许写 PCM_PATH_CTL_1 的接口，保留软斜坡配置位） */
+/** @brief 静音控制（按通路保留软斜坡配置位） */
 esp_err_t cs43131_set_mute(i2c_master_bus_handle_t i2c_bus, bool mute);
 
 #ifdef __cplusplus

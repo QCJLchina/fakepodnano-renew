@@ -45,7 +45,11 @@ AudioDecoder* audio_decoder_create_for_file(const char *filepath, FILE *f)
     } else if (str_ends_with_nocase(filepath, ".mp3")) {
         dec = new Mp3Decoder();
     } else if (str_ends_with_nocase(filepath, ".dsf") || str_ends_with_nocase(filepath, ".dsd")) {
+        // A rejected DSF must never be interpreted as compressed PCM by sync-word sniffing.
         dec = new DsdDecoder();
+        if (dec->open(f)) return dec;
+        delete dec;
+        return NULL;
     } else if (str_ends_with_nocase(filepath, ".m4a") || str_ends_with_nocase(filepath, ".aac")) {
         dec = new AacDecoder();
     }

@@ -24,7 +24,7 @@ static esp_err_t uac_apply_rate(uint32_t sample_rate)
 {
     audio_format_t fmt = {
         .sample_rate = sample_rate,
-        .bits_per_sample = CONFIG_UAC_BIT_RESOLUTION,
+        .bits_per_sample = uac_device_speaker_bits(),
         .channels = CONFIG_UAC_SPEAKER_CHANNEL_NUM,
     };
     esp_err_t result = audio_pipeline_reconfig(&fmt);
@@ -64,7 +64,7 @@ static esp_err_t uac_spk_output_cb(uint8_t *buf, size_t len, void *cb_ctx)
         s_logged_first = true;
         ESP_LOGI(TAG, "收到首包音频: %u 字节 @ %lu Hz / %d bit，写入 %u 字节 (ret=%s)",
                  (unsigned)len, (unsigned long)s_uac_current_sample_rate,
-                 CONFIG_UAC_BIT_RESOLUTION, (unsigned)bytes_written, esp_err_to_name(wr));
+                 uac_device_speaker_bits(), (unsigned)bytes_written, esp_err_to_name(wr));
     }
     return wr;
 }
@@ -136,7 +136,7 @@ esp_err_t usb_uac_service_start(void)
         return ret;
     }
 
-    ESP_LOGI(TAG, "USB UAC 声卡已就绪：44.1/48/88.2/96 kHz，%d-bit 立体声", CONFIG_UAC_BIT_RESOLUTION);
+    ESP_LOGI(TAG, "USB UAC 声卡已就绪：44.1/48/88.2/96 kHz，24/32-bit 立体声");
 
     s_started = true;
     return ESP_OK;
@@ -170,4 +170,9 @@ uint64_t usb_uac_get_rx_bytes(void)
 uint32_t usb_uac_get_current_sample_rate(void)
 {
     return s_uac_current_sample_rate;
+}
+
+uint8_t usb_uac_get_current_bits(void)
+{
+    return uac_device_speaker_bits();
 }

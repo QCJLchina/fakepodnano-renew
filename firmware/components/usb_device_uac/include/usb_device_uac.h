@@ -50,6 +50,9 @@ typedef struct  {
  */
 esp_err_t uac_device_init(uac_device_config_t *config);
 
+/** Valid PCM bits in the selected speaker alternate setting. */
+uint8_t uac_device_speaker_bits(void);
+
 #ifdef __cplusplus
 }
 #endif

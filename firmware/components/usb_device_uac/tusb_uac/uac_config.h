@@ -16,6 +16,14 @@ extern "C" {
 #define DEFAULT_SAMPLE_RATE  CONFIG_UAC_SAMPLE_RATE          /*!< SAMPLE RATE */
 
 /* USB 全速只认这一张表。包长上限和默认采样率都从这里来，不要在别处再写一份。 */
+// Two valid-bit resolutions share one 32-bit subslot and the same endpoint size.
+#if SPEAK_CHANNEL_NUM && !MIC_CHANNEL_NUM && CONFIG_UAC_BIT_RESOLUTION_24_IN_32
+#define UAC_SPEAKER_FORMAT_COUNT 2
+#define UAC_SECOND_RESOLUTION 32
+#else
+#define UAC_SPEAKER_FORMAT_COUNT 1
+#endif
+
 #define UAC_SAMPLE_RATE_LIST 44100, 48000, 88200, 96000
 #define UAC_SAMPLE_RATE_COUNT 4
 #define UAC_SAMPLE_RATE_MAX   96000

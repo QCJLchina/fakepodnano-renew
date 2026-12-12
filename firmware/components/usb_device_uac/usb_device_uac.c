@@ -40,7 +40,12 @@ enum {
 };
 
 // Resolution per format
-const uint8_t spk_resolutions_per_format[CFG_TUD_AUDIO_FUNC_1_N_FORMATS] = {CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX};
+const uint8_t spk_resolutions_per_format[CFG_TUD_AUDIO_FUNC_1_N_FORMATS] = {
+    CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX,
+#if UAC_SPEAKER_FORMAT_COUNT == 2
+    UAC_SECOND_RESOLUTION,
+#endif
+};
 const uint8_t mic_resolutions_per_format[CFG_TUD_AUDIO_FUNC_1_N_FORMATS] = {CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_TX};
 
 typedef struct {
@@ -50,10 +55,10 @@ typedef struct {
     int16_t volume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1];      // SPK feature unit (RX = OUT = SPK), +1 for master channel 0
     uint8_t mic_buf1[CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ];      // Buffer for microphone data
     uint8_t mic_buf2[CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ];      // Buffer for microphone data
-    uint8_t spk_buf[CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ];      // Buffer for speaker data
+    uint8_t spk_buf[2 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX]; // Owned by usb_spk_task
     uint8_t *mic_buf_write;                                      // Pointer to the buffer to write to
     uint8_t *mic_buf_read;                                       // Pointer to the buffer to read from
-    int spk_data_size;                                           // Speaker data size received in the last frame
+    volatile bool spk_prefill;
     int mic_data_size;
     int spk_itf_num;
     int mic_itf_num;
@@ -62,13 +67,18 @@ typedef struct {
     uint32_t current_sample_rate;                                // Current resolution, update on format change
     TaskHandle_t mic_task_handle;
     TaskHandle_t spk_task_handle;
-    size_t spk_bytes_per_ms;
     size_t mic_bytes_per_ms;
-    bool spk_active;
+    volatile bool spk_active;
     bool mic_active;
 } uac_device_t;
 
 static uac_device_t *s_uac_device = NULL;
+uint8_t uac_device_speaker_bits(void)
+{
+    return s_uac_device && s_uac_device->spk_resolution
+        ? s_uac_device->spk_resolution : CONFIG_UAC_BIT_RESOLUTION;
+}
+
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 #define UAC_ENTER_CRITICAL()    portENTER_CRITICAL(&s_mux)
 #define UAC_EXIT_CRITICAL()     portEXIT_CRITICAL(&s_mux)
@@ -194,7 +204,6 @@ static bool tud_audio_clock_set_request(uint8_t rhport, audio_control_request_t 
                      (unsigned long)s_uac_device->current_sample_rate,
                      (unsigned long)target_sample_rate);
             s_uac_device->current_sample_rate = target_sample_rate;
-            s_uac_device->spk_bytes_per_ms = target_sample_rate / 1000 * SPEAK_CHANNEL_NUM * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_RX;
             s_uac_device->mic_bytes_per_ms = target_sample_rate / 1000 * MIC_CHANNEL_NUM * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_TX;
 
             if (s_uac_device->user_cfg.set_sample_rate_cb) {
@@ -336,7 +345,6 @@ bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const 
 #if SPEAK_CHANNEL_NUM
     if (s_uac_device->spk_itf_num == itf && alt == 0) {
         TU_LOG2("Speaker interface closed");
-        s_uac_device->spk_data_size = 0;
         s_uac_device->spk_active = false;
         if (s_uac_device->user_cfg.spk_active_cb) {
             s_uac_device->user_cfg.spk_active_cb(false, s_uac_device->user_cfg.cb_ctx);
@@ -365,10 +373,10 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
 
 #if SPEAK_CHANNEL_NUM
     if (s_uac_device->spk_itf_num == itf && alt != 0) {
-        s_uac_device->spk_data_size = 0;
+        if (alt > TU_ARRAY_SIZE(spk_resolutions_per_format)) return false;
         s_uac_device->spk_resolution = spk_resolutions_per_format[alt - 1];
+        s_uac_device->spk_prefill = true;
         s_uac_device->spk_active = true;
-        s_uac_device->spk_bytes_per_ms = s_uac_device->current_sample_rate / 1000 * SPEAK_CHANNEL_NUM * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_RX;
         xTaskNotifyGive(s_uac_device->spk_task_handle);
         if (s_uac_device->user_cfg.spk_active_cb) {
             s_uac_device->user_cfg.spk_active_cb(true, s_uac_device->user_cfg.cb_ctx);
@@ -415,36 +423,28 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received, uint8_t fu
     (void)ep_out;
     (void)cur_alt_setting;
 
-    static bool new_play = false;
+    (void)n_bytes_received;
     static int64_t last_time = 0;
     int64_t now = esp_timer_get_time();
-
-    /**
-     * @brief If no data is received for a certain period, it is considered as the initiation
-     *        of a new audio transmission. At this point, the FIFO data is cleared, and a segment
-     *        of data is buffered in the I2S.
-     */
-    if (now - last_time > 100 * CONFIG_UAC_SPK_NEW_PLAY_INTERVAL) {
-        new_play = true;
-        tud_audio_n_clear_ep_out_ff(func_id);
+    if (now - last_time > 1000LL * CONFIG_UAC_SPK_NEW_PLAY_INTERVAL) {
+        s_uac_device->spk_prefill = true;
     }
     last_time = now;
 
-    int bytes_remained = tud_audio_n_available(func_id);
-
-    size_t bytes_require = s_uac_device->spk_bytes_per_ms;
-
-    if (new_play) {
-        /*!< Buffer a segment of data in the I2S and control the data size to be half of the UAC FIFO size. */
-        bytes_require = SPK_INTERVAL_MS * s_uac_device->spk_bytes_per_ms / 2;
-        if (bytes_remained < bytes_require) {
-            return true;
-        }
-        new_play = false;
+    // Let the USB FIFO absorb scheduling delays. Never overwrite data still
+    // being sent to I2S, or round 44.1/88.2 kHz down to whole frames per ms.
+    if (!s_uac_device->spk_active || !s_uac_device->spk_task_handle) return true;
+    if (s_uac_device->spk_prefill) {
+        if (tud_audio_n_available(func_id) < CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ / 2) return true;
+        s_uac_device->spk_prefill = false;
     }
-
-    s_uac_device->spk_data_size = tud_audio_n_read(func_id, s_uac_device->spk_buf, bytes_require);
-    xTaskNotifyGive(s_uac_device->spk_task_handle);
+    if (xPortInIsrContext()) {
+        BaseType_t wake = pdFALSE;
+        vTaskNotifyGiveFromISR(s_uac_device->spk_task_handle, &wake);
+        if (wake) portYIELD_FROM_ISR();
+    } else {
+        xTaskNotifyGive(s_uac_device->spk_task_handle);
+    }
     return true;
 }
 
@@ -479,21 +479,16 @@ bool tud_audio_tx_done_isr(uint8_t rhport, uint16_t n_bytes_sent, uint8_t func_i
 #if SPEAK_CHANNEL_NUM
 static void usb_spk_task(void *pvParam)
 {
+    uac_device_t *dev = s_uac_device;
     while (1) {
-        if (s_uac_device->spk_active == false) {
-            ulTaskNotifyTake(pdFAIL, portMAX_DELAY);
-            continue;
-        }
-        // clear the notification
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (s_uac_device->spk_data_size == 0) {
-            continue;
+        while (dev->spk_active && !dev->spk_prefill) {
+            uint16_t size = tud_audio_n_read(0, dev->spk_buf, sizeof(dev->spk_buf));
+            if (!size) break;
+            if (dev->spk_active && dev->user_cfg.output_cb) {
+                dev->user_cfg.output_cb(dev->spk_buf, size, dev->user_cfg.cb_ctx);
+            }
         }
-        // playback the data from the ring buffer chunk by chunk
-        if (s_uac_device->user_cfg.output_cb) {
-            s_uac_device->user_cfg.output_cb((uint8_t *)s_uac_device->spk_buf, s_uac_device->spk_data_size, s_uac_device->user_cfg.cb_ctx);
-        }
-        s_uac_device->spk_data_size = 0;
     }
 }
 #endif

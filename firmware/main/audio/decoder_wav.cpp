@@ -66,8 +66,19 @@ bool WavDecoder::open(FILE *file)
         if (fread(&ch, 1, sizeof(ch), m_file) != sizeof(ch)) break;
 
         if (memcmp(ch.chunk_id, "fmt ", 4) == 0) {
-            size_t read_sz = ch.chunk_size < sizeof(fmt) ? ch.chunk_size : sizeof(fmt);
-            if (fread(&fmt, 1, read_sz, m_file) != read_sz) return false;
+            size_t read_sz = sizeof(fmt);
+            if (ch.chunk_size < read_sz || fread(&fmt, 1, read_sz, m_file) != read_sz) return false;
+            // High-rate integer WAVs are often WAVE_FORMAT_EXTENSIBLE. Only accept PCM.
+            if (fmt.audio_format == 0xFFFE) {
+                static const uint8_t pcm_guid[] = {
+                    1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71
+                };
+                uint8_t ext[24];
+                read_sz += sizeof(ext);
+                if (ch.chunk_size < read_sz || fread(ext, 1, sizeof(ext), m_file) != sizeof(ext) ||
+                    (ext[0] | (ext[1] << 8)) < 22 || memcmp(ext + 8, pcm_guid, sizeof(pcm_guid))) return false;
+                fmt.audio_format = 1;
+            }
             if (ch.chunk_size > read_sz) {
                 fseek(m_file, ch.chunk_size - read_sz, SEEK_CUR);
             }
@@ -79,8 +90,9 @@ bool WavDecoder::open(FILE *file)
             break; /* 找到了 data 区，后续直接读取数据 */
         } else {
             /* 跳过未知 chunk */
-            fseek(m_file, ch.chunk_size, SEEK_CUR);
+            if (fseek(m_file, ch.chunk_size, SEEK_CUR)) return false;
         }
+        if ((ch.chunk_size & 1) && fseek(m_file, 1, SEEK_CUR)) return false;
     }
 
     if (!has_fmt || !has_data || fmt.audio_format != 1 /* PCM */) {
@@ -96,6 +108,7 @@ bool WavDecoder::open(FILE *file)
         return false;
     }
 
+    if (fmt.block_align != fmt.num_channels * (fmt.bits_per_sample / 8) || !fmt.sample_rate) return false;
     m_info.fmt.sample_rate = fmt.sample_rate;
     m_info.fmt.bits_per_sample = (uint8_t)fmt.bits_per_sample;
     m_info.fmt.channels = (uint8_t)fmt.num_channels;

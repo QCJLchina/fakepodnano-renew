@@ -171,6 +171,7 @@ extern "C" bool usb_uac_service_is_started(void)  { return uac_active() || s_uac
 extern "C" uint64_t usb_uac_get_rx_bytes(void)    { return (uac_active() || s_uac_started) ? SIM_UAC_RX_BYTES : 0; }
 extern "C" bool usb_uac_is_streaming(void)        { return uac_active() || s_uac_started; }
 
+extern "C" uint8_t usb_uac_get_current_bits(void) { return 32; }
 extern "C" uint32_t usb_uac_get_current_sample_rate(void)
 {
     return (uac_active() || s_uac_started) ? (uint32_t)SIM_UAC_SAMPLE_RATE : 0;

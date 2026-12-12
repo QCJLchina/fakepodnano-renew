@@ -5,9 +5,9 @@
  * （460x460 截图，2x 采集，本文件里的数字都是「截图像素 / 2」）。
  *
  * 版式（页面内坐标，页面内边距 18/14：屏幕坐标 = 页面坐标 + (18, 14)）：
- *   header   y=0    高 28  左「桌面」药丸 / 中「USB DAC 384k/32bit」绿徽标 / 右 CS43131
+ *   header   y=0    高 28  左「桌面」药丸 / 中「USB DAC 96k/32bit」绿徽标 / 右 CS43131
  *   大数字   y=115  高 52  48 号字基线落在页面 y=167（屏幕 181，基线 172）
- *   格式行   y=169         基线 198，32-bit / Dual-Channel MasterHIFI Direct
+ *   格式行   y=169         基线 198，24 / 32-bit Stereo PCM
  *   频谱     y=254  高 70  8 根 16x(8..70) 圆角柱，柱底对齐屏幕 338
  *   信息卡   y=392  高 40  HOST / FORMAT 两栏（屏幕 406..446，设计 406.5..445.5）
  *   手势条   挂在 screen 上（页面有 14px 下内边距，挂 page 会比设计稿高 14px）
@@ -65,7 +65,7 @@
 #define UAC_FOOTER_R      16
 #define UAC_FOOTER_PADX   18
 #define UAC_FOOTER_VAL_W  160   /* 左栏值宽，够放 Windows PC (ASIO/WASAPI) */
-#define UAC_FOOTER_FMT_W  110   /* 右栏值宽，够放 32-bit Float/PCM */
+#define UAC_FOOTER_FMT_W  110   /* 右栏值宽，够放 Stereo PCM */
 
 
 /* ------------------------------------------------------------------
@@ -160,7 +160,7 @@ lv_obj_t* ui_view_uac_create(void)
     lv_obj_add_event_cb(pill, uac_home_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     /* 中：绿色 USB DAC 徽标 */
-    lv_obj_t *badge = ui_badge_create(header, 0, 0, "USB DAC 384k/32bit",
+    lv_obj_t *badge = ui_badge_create(header, 0, 0, "USB DAC 96k/32bit",
                                       UI_COL_ACCENT, UI_COL_ACCENT_SOFT, UI_COL_ACCENT_LINE,
                                       UAC_BADGE_H, NULL);
     lv_obj_align(badge, LV_ALIGN_TOP_MID, 0, (UAC_HEADER_H - UAC_BADGE_H) / 2);
@@ -175,7 +175,7 @@ lv_obj_t* ui_view_uac_create(void)
     lv_obj_set_flex_align(rate, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(rate, 4, 0);
 
-    /* 工程里最大只有 48 号（设计稿 68px）；数字用宽度自适应，最长 "384.0"，
+    /* 工程里最大只有 48 号（设计稿 68px）；数字用宽度自适应，最长 "96.0"，
      * 不存在截断风险，所以不设固定宽度（固定宽度会让 kHz 一起偏移）。 */
     s_lbl_rate = ui_label_create(rate, "--", UI_FONT_HUGE, UI_COL_TEXT);
     lv_obj_set_style_text_letter_space(s_lbl_rate, -1, 0);
@@ -186,7 +186,7 @@ lv_obj_t* ui_view_uac_create(void)
     lv_obj_set_style_translate_y(s_lbl_unit, -(9 - 4), 0);
 
     /* ---------------- 格式副标题 ---------------- */
-    s_lbl_tag = ui_label_create(page, "32-bit / Dual-Channel MasterHIFI Direct",
+    s_lbl_tag = ui_label_create(page, "24 / 32-bit Stereo PCM",
                                 UI_FONT_CJK_S, UI_COL_TEXT2);
     lv_obj_set_width(s_lbl_tag, UAC_CONTENT_W);
     lv_label_set_long_mode(s_lbl_tag, LV_LABEL_LONG_DOT);
@@ -240,7 +240,7 @@ lv_obj_t* ui_view_uac_create(void)
     lv_obj_set_flex_align(fmt_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(fmt_box, 4, 0);
     ui_label_create(fmt_box, "FORMAT:", UI_FONT_TINY, UI_COL_TEXT2);
-    ui_label_create(fmt_box, "32-bit Float/PCM", UI_FONT_TINY, UI_COL_TEXT);
+    ui_label_create(fmt_box, "Stereo PCM", UI_FONT_TINY, UI_COL_TEXT);
 
     /* ---------------- 手势提示条（挂 screen 才能贴到屏幕底 6px） ---------------- */
     ui_gesture_hint_create(s_screen);
@@ -301,7 +301,7 @@ void ui_view_uac_update(void)
         s_last_sr = sr;
         char buf[16];
         if (sr >= 1000) {
-            snprintf(buf, sizeof(buf), "%.1f", (double)sr / 1000.0);   /* 384000 -> 384.0 */
+            snprintf(buf, sizeof(buf), "%.1f", (double)sr / 1000.0);   /* 96000 -> 96.0 */
         } else {
             snprintf(buf, sizeof(buf), "--");                          /* 未连接 */
         }
@@ -318,6 +318,14 @@ void ui_view_uac_update(void)
     bool active = started && (streaming || inflow ||
                               audio_pipeline_owner() == AUDIO_OWNER_UAC);
     int vol = (int)audio_pipeline_get_volume();
+
+    static uint8_t last_bits = 0;
+    uint8_t bits = active ? usb_uac_get_current_bits() : 0;
+    if (bits != last_bits) {
+        last_bits = bits;
+        lv_label_set_text(s_lbl_tag, bits == 32 ? "32-bit Stereo PCM" :
+                                     bits == 24 ? "24-bit Stereo PCM" : "24 / 32-bit Stereo PCM");
+    }
 
     /* 状态切换时才改不透明度，避免每帧刷样式 */
     int act = active ? 1 : 0;

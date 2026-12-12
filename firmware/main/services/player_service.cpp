@@ -27,7 +27,11 @@ extern const uint8_t demo_end[] asm("_binary_NightLine_mp3_end");
 
 static FILE *open_track(const char *path)
 {
-    if (strcmp(path, PLAYER_DEMO_PATH) != 0) return fopen(path, "rb");
+    if (strcmp(path, PLAYER_DEMO_PATH) != 0) {
+        FILE *file = fopen(path, "rb");
+        if (file) setvbuf(file, nullptr, _IOFBF, 16384);
+        return file;
+    }
     return fmemopen(const_cast<uint8_t *>(demo_start), demo_end - demo_start, "rb");
 }
 
@@ -123,7 +127,9 @@ static void player_task(void *arg)
                         continue;
                     }
                     s_output_held = true;
-                    esp_err_t setup = audio_pipeline_reconfig(&s_status.track_info.fmt);
+                    const auto &track = s_status.track_info;
+                    esp_err_t setup = track.is_dop_dsd ? audio_pipeline_reconfig_dop(&track.fmt)
+                                                       : audio_pipeline_reconfig(&track.fmt);
                     if (setup != ESP_OK) {
                         player_output_error(setup);
                         xSemaphoreGive(s_mutex);
