@@ -2,6 +2,18 @@
 
 面向 FAKE_POD_NANO（ESP32-S3、CS43131、460×460 AMOLED）的播放器固件与配套工程。支持 TF 卡本地播放、USB DAC 和 LVGL 触控界面。
 
+## 界面截图
+
+以下截图由 Windows 模拟器使用当前固件的 LVGL 界面以 460×460 原始分辨率渲染。
+
+| 首页 | 播放页 |
+| --- | --- |
+| ![播放器首页](docs/screenshots/home.png) | ![歌曲播放页](docs/screenshots/player.png) |
+
+| TF 卡音乐库 | 系统设置 |
+| --- | --- |
+| ![TF 卡音乐库](docs/screenshots/files.png) | ![系统设置](docs/screenshots/settings.png) |
+
 ## 当前功能
 
 - 首页突出当前曲目与封面，底部可进入音乐目录、USB 模式和系统设置。播放页使用玻璃风格的控制栏，显示进度、播放状态和音频格式。
