@@ -3,7 +3,7 @@
  * ====================================================
  * 负责：
  *   - 初始化 I2S DMA 主机通道
- *   - 动态调整采样率与位深。USB 全速下最高 96 kHz / 24-bit-in-32。
+ *   - 动态调整采样率与位深。USB 全速下最高 96 kHz / 24/32-bit PCM。
  *   - 统筹 CS43131 与 ESP32 I2S 硬件时钟同步
  *   - 提供流式 PCM 写入接口，具备 DMA 缓冲与零拷贝机制
  */
@@ -56,6 +56,8 @@ esp_err_t audio_pipeline_init(void);
  *        同时更新 I2S 与 CS43131 的寄存器
  */
 esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt);
+/** 本地 DSF 专用。禁止对 DoP 位流混音、重采样或执行 EQ。 */
+esp_err_t audio_pipeline_reconfig_dop(const audio_format_t *fmt);
 
 /**
  * @brief 向音频 DMA 写入 PCM 数据（阻塞写入或超时返回）

@@ -3,7 +3,7 @@
  * ============================================
  * 突破原固件 16bit 44.1kHz 限制！
  * 支持：
- *   - 全速 USB 下 44.1 / 48 / 88.2 / 96 kHz，24-bit（32-bit slot）立体声
+ *   - 全速 USB 下 44.1 / 48 / 88.2 / 96 kHz，24/32-bit（32-bit slot）立体声
  *   - 动态采样率感知与 I2S/CS43131 瞬时重配
  *   - 与本地播放互斥：正在播本地文件时拒绝 USB 推流
  *   - Windows/Mac 系统音量联动 CS43131 硬件音量
@@ -13,6 +13,7 @@
 
 #include "esp_err.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,9 @@ bool usb_uac_is_streaming(void);
  * @brief 获取当前 USB Host (Windows) 下发的实际采样率
  */
 uint32_t usb_uac_get_current_sample_rate(void);
+
+/** 当前 USB 流的有效位深，区别于固定的 32 位传输槽。 */
+uint8_t usb_uac_get_current_bits(void);
 
 #ifdef __cplusplus
 }

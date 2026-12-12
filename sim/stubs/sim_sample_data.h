@@ -18,7 +18,7 @@
 #define SIM_BATTERY_PCT          95
 
 /* --- USB UAC / CS43131 --- */
-#define SIM_UAC_SAMPLE_RATE      384000   /* design: "384.0 kHz" */
+#define SIM_UAC_SAMPLE_RATE      96000
 #define SIM_UAC_BITS             32
 #define SIM_UAC_RX_BYTES         (123456789ULL)
 #define SIM_DAC_NAME             "CS43131"

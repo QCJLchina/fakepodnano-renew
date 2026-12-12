@@ -30,7 +30,7 @@ extern "C" {
 #define CFG_TUD_AUDIO_FUNC_1_DESC_LEN                                TUD_AUDIO_DEVICE_DESC_LEN
 
 // How many formats are used, need to adjust USB descriptor if changed
-#define CFG_TUD_AUDIO_FUNC_1_N_FORMATS                               1
+#define CFG_TUD_AUDIO_FUNC_1_N_FORMATS UAC_SPEAKER_FORMAT_COUNT
 
 /* 包长按同一张表的最高采样率计算。96k × 4 × 2 = 768，再留一帧仍低于 1023。 */
 #define CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE                         UAC_SAMPLE_RATE_MAX

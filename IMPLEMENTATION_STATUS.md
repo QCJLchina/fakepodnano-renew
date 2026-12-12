@@ -34,12 +34,12 @@
 | 播放器页面（按设计稿重写） | ✅ | `ui/ui_view_player.cpp`（桌面药丸+格式徽标+黑胶唱盘/封面+进度条+58/72/58大三键+音量HUD） |
 | 系统设置页（按设计稿重写） | ✅ | `ui/ui_view_settings.cpp`（7张高质感卡片+6档亮度/EQ/自动息屏/IMU+独立关于本设备页） |
 | USB 模式选择页（按设计稿重写）| ✅ | `ui/ui_view_usbmode.cpp`（两张大卡片：USB DAC / U盘模式） |
-| USB DAC 仪表盘（按设计稿重写）| ✅ | `ui/ui_view_uac.cpp`（384.0kHz 大字+格式卡+跳动频谱柱+HOST/FORMAT底卡） |
+| USB DAC 仪表盘 | ✅ | `ui/ui_view_uac.cpp`（显示主机采样率和有效位深，最高 96 kHz / 32 位） |
 | UI 设计令牌与通用控件 | ✅ | `ui/ui_theme.h`、`ui/ui_theme.cpp`（设计真源原型颜色/尺寸/排版，禁手写魔数） |
 | UI 原生 Material 图标资产 | ✅ | `ui/ui_icons.c`、`ui/ui_icons.h`（由 prototype SVG 导出的 RGB565+Alpha 精准位图） |
 | 宿主端 LVGL 8.4 渲染器 | ✅ | `sim/`（MSVC+Ninja+全量 CJK 字体，可即时生成 460x460 各视图真实渲染） |
 | 全量 CJK 高质量中文字库 | ✅ | `ui/fonts/ui_font_cjk_16.c`、`ui_font_cjk_20.c`（DengXian 16 常规+20 粗体，解决缺字方块） |
-| 音频原生直通（44.1/48/88.2/96k × 16/24/32bit，不再统一压成 44.1k/16） | ✅ | `audio/audio_pipeline.cpp`（`hw_rate_supported` / `hw_bits_supported`） |
+| PCM 原采样率输出，最高 384 kHz / 32 位 | ✅ | `audio/audio_pipeline.cpp` 与 `cs43131_rate_supported` |
 | 上一曲/下一曲（目录内循环） | ✅ | `services/player_service.cpp`（`player_next/prev`） |
 | 播放器三键 | ✅ | `ui/ui_view_player.cpp` |
 | 物理按键（GPIO48=功能键，GPIO0=电源键） | ✅ | `services/button_service.cpp` |
@@ -48,7 +48,7 @@
 | 专辑封面（FLAC PICTURE / MP3 ID3 APIC + tjpgd 解码） | ✅ | `services/album_art.cpp`、`third_party/tjpgd/` |
 | EQ 均衡器（3 段，5 预设） | ✅ | `audio/audio_pipeline.cpp` |
 | M4A 容器解析（MP4 demux + Helix raw AAC） | ✅ | `audio/decoder_aac.cpp` |
-| DSD(DoP) 实验性输出 | ⚠️ 已实现，硬件通路未知 | `audio/decoder_dsd.cpp`（见限制） |
+| 本地 DSF 经 DoP 输出 | DSD64 实机短测通过，DSD128 实验性支持 | `audio/decoder_dsd.cpp`（见限制） |
 | Apple CTS 标准对时 (0x1805/0x2A2B) | ✅ | `services/ble_time_sync.cpp` |
 | BLE OTA (0xFFF0/1/2/3) | ✅ | `services/ble_time_sync.cpp` |
 | MSC U盘模式 | ✅ 独立固件变体（已编译、启动路径已验证） | `components/usb_msc_dev`（Kconfig `FAKEPOD_USB_MSC_MODE`） |
@@ -83,13 +83,13 @@
 
 ### USB 声卡
 - 进入「USB DAC」卡片/长按功能键才启动（开机不占用 USB）
-- UAC2.0：44.1/48/88.2/96kHz、24bit-in-32、立体声（全速 USB 带宽上限 96k）
-- 电脑下发的采样率/位深**直通**到 I2S+CS43131（不再统一压成 44.1k/16bit）：Windows 选「24 位 / 96000 Hz」时 DAC 实际就是 96kHz/24bit
+- UAC2 立体声 PCM 支持 44.1、48、88.2、96 kHz。两档有效位深为 24 位和 32 位，传输槽均为 32 位。
+- ESP32-S3 原生 USB 为全速，无法承载 384 kHz / 32 位双声道 PCM。
+- Windows 已识别声卡并接受两档格式查询，但上次 WASAPI 独占播放返回 `0x88890008`。调整声道映射和接收缓冲后，仍需复测实际播放。
 
 ### 本地播放（TF 卡）
-- 44.1 / 48 / 88.2 / 96 kHz × 16 / 24 / 32 bit **原生直通**：I2S 槽宽随源格式切换，CS43131 的 ASP 分频档同步重配
-- 单声道、22.05k/32k 等非标准帧率、>96kHz 的 PCM 才走软件重采样（≤96k 源落到 44.1k/16bit，>96k 源落到 96k/16bit）
-- DoP（DSD over PCM，176.4k/24bit 立体声）原样直通，不重采样
+- PCM 原采样率输出覆盖 32 / 44.1 / 48 / 88.2 / 96 / 176.4 / 192 / 352.8 / 384 kHz。I²S 固定立体声 32 位槽，单声道复制到左右两路，其他 PCM 采样率重采样到 48 kHz。
+- DSF 支持单声道和双声道。DoP 使用 176.4 或 352.8 kHz 载波的高 24 位，绕过重采样和 EQ。
 
 ### BLE
 - 设备名 `FAKE_POD_NANO`
@@ -104,7 +104,7 @@
 
 ## 四、已知限制（如实说明）
 
-1. **DSD(DoP)**：已按 DoP 标准封装 24bit/176.4k 输出，但 **CS43131 是否支持 DoP / PCB 是否把 DSD 引脚接出未知**。可能无声或噪声，属硬件通路限制，不影响 PCM 各格式。
+1. **DSD(DoP)**：CS43131 通过 ASP 接收 DoP。DSD64 实机短测锁定且耳机有声。DSD128 能出声，但播放中出现 DSD_RATE_ERROR，暂列实验性支持。未实现 USB DSD。
 2. **MSC U盘模式（已修复底层并支持双分区联动）**：
    - **底层死穴修复**：已在 `components/usb_msc_dev/usb_msc_dev.c` 补齐 `usb_new_phy()`（OTG 内部 PHY 初始化）与 `usb_msc_task`（`tud_task` 轮询任务），并补全 `usb` 驱动依赖与 `audio_pipeline_dac_probe` 导出，解决了原版无法枚举 USB 设备与编译报错问题。
    - **双固件联动机制**：
@@ -121,6 +121,6 @@
 ## 五、已知待人工验证点
 
 - MSC U盘：需插入 TF 卡后接电脑确认出现可移动磁盘（代码已编译并进入 MSC 路径）
-- DSD(DoP)：需实测是否有声（依赖 DAC 是否支持 DoP / DSD 引脚）
+- 高码率 TF 卡连续播放待验证。384 kHz / 32 位 WAV 和 DSD64 的实机短测使用内存文件。
 - M4A：需实测可播放
 - 陀螺仪「双击」灵敏度需按手感微调（`imu_service.cpp` 中的 `TAP_G` / `TILT_G`）

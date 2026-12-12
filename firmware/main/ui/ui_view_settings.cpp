@@ -318,7 +318,7 @@ static void build_about_page(lv_obj_t *screen)
         "16MB Flash / 8MB Octal PSRAM",
         "Cirrus Logic CS43131 MasterHIFI",
         "2.0\" AMOLED 460x460 (CO5300)",
-        "384.0 kHz / 32-bit & DSD256",
+        "384 kHz / 32-bit & DSD64",
     };
 
     const int y0 = 42;

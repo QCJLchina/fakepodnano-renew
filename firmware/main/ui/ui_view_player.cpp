@@ -85,14 +85,14 @@ static void fmt_khz(char *out, size_t out_len, uint32_t sr)
     }
 }
 
-static const char* decoder_type_name(audio_type_t t)
+static const char* decoder_type_name(const audio_track_info_t &track)
 {
-    switch (t) {
+    switch (track.type) {
         case DECODER_TYPE_FLAC:    return "FLAC";
         case DECODER_TYPE_WAV:     return "WAV";
         case DECODER_TYPE_MP3:     return "MP3";
         case DECODER_TYPE_AAC_M4A: return "AAC";
-        case DECODER_TYPE_DSD_DSF: return "DSD64";
+        case DECODER_TYPE_DSD_DSF: return track.fmt.sample_rate == 352800 ? "DSD128" : "DSD64";
         default:                   return "PCM";
     }
 }
@@ -447,14 +447,17 @@ void ui_view_player_update(void)
         fmt_khz(khz, sizeof(khz), st.track_info.fmt.sample_rate);
 
         if (s_lbl_badge) {
-            lv_label_set_text(s_lbl_badge, decoder_type_name(st.track_info.type));
+            lv_label_set_text(s_lbl_badge, decoder_type_name(st.track_info));
         }
 
         ui_track_labels(s_lbl_title, s_lbl_artist, st.current_path);
         if (s_lbl_rate) {
             char rate[64];
-            snprintf(rate, sizeof(rate), "%s / %dbit", khz,
-                     (int)st.track_info.fmt.bits_per_sample);
+            if (st.track_info.is_dop_dsd) {
+                snprintf(rate, sizeof(rate), "DoP %s", khz);
+            } else {
+                snprintf(rate, sizeof(rate), "%s / %dbit", khz, (int)st.track_info.fmt.bits_per_sample);
+            }
             lv_label_set_text(s_lbl_rate, rate);
         }
 

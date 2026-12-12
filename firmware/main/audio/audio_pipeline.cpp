@@ -58,11 +58,20 @@ _Static_assert(OUT_BITS_FIXED == 32,
 
 static uint32_t s_dac_rate = 0;         /* DAC 当前已配置的采样率，0 = 尚未启动播放链路 */
 
-/* I2S 能直接承载的采样率，其余回落到 48 kHz */
-static bool hw_rate_supported(uint32_t rate)
+static bool s_dop = false;
+static constexpr unsigned DMA_FRAMES = 256;
+static constexpr unsigned DMA_COUNT = 8;
+
+// DMA 空闲时也要保持左右声道的 DoP 标记同步，否则暂停会让 DAC 失锁。
+// 每个描述符都是偶数帧，DSF 每次写入也按偶数帧对齐。
+static bool IRAM_ATTR fill_dop_idle(i2s_chan_handle_t, i2s_event_data_t *event, void *)
 {
-    return rate == 32000 || rate == 44100 || rate == 48000 || rate == 88200 ||
-           rate == 96000 || rate == 176400 || rate == 192000;
+    auto *buf = static_cast<uint32_t *>(event->dma_buf);
+    for (size_t i = 0; i < event->size / sizeof(uint32_t); i += 4) {
+        buf[i] = buf[i + 1] = 0x05696900;
+        buf[i + 2] = buf[i + 3] = 0xFA696900;
+    }
+    return false;
 }
 
 static audio_format_t s_src_fmt = {
@@ -125,11 +134,11 @@ static i2s_std_slot_config_t make_slot_fixed_32bit(void)
  * --------------------------------------------------------------- */
 static esp_err_t i2s_driver_setup(const audio_format_t *fmt)
 {
-    /* 1. 通道分配（启用 TX 通道，使用 APLL 获得高保真超低抖动音频时钟） */
+    /* 1. 通道分配（TX 主机） */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
-    chan_cfg.dma_frame_num = 256;   /* 32bit 槽位时单缓冲 2KB，6 个共 12KB 内部 DMA */
-    chan_cfg.auto_clear = true;
+    chan_cfg.dma_desc_num = DMA_COUNT;
+    chan_cfg.dma_frame_num = DMA_FRAMES;
+    chan_cfg.auto_clear_before_cb = true;
 
     esp_err_t ret = i2s_new_channel(&chan_cfg, &s_tx_chan, NULL);
     if (ret != ESP_OK) {
@@ -244,7 +253,52 @@ audio_owner_t audio_pipeline_owner(void)
     return s_owner;
 }
 
-esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
+static esp_err_t set_output_clock(const audio_format_t &hw, bool dop)
+{
+    if (s_current_fmt.sample_rate) {
+        esp_err_t ret = i2s_channel_disable(s_tx_chan);
+        if (ret != ESP_OK) return ret;
+        s_current_fmt.sample_rate = 0;
+    }
+
+    // Avoid 45.1584 MHz: IDF 5.5.5's 32-bit fractional search overflows and
+    // selects 3 + 26/223. Keep MCLK below 80 MHz and BCLK at 64 * Fs.
+    i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(hw.sample_rate);
+    if (hw.sample_rate == 176400 || hw.sample_rate == 384000) {
+        clock.mclk_multiple = I2S_MCLK_MULTIPLE_128;
+    } else if (hw.sample_rate == 352800) {
+        clock.mclk_multiple = I2S_MCLK_MULTIPLE_192;
+    }
+    esp_err_t ret = i2s_channel_reconfig_std_clock(s_tx_chan, &clock);
+    if (ret != ESP_OK) return ret;
+    i2s_chan_info_t info = {};
+    ret = i2s_channel_get_info(s_tx_chan, &info);
+    if (ret != ESP_OK) return ret;
+    const uint32_t target = hw.sample_rate * clock.mclk_multiple;
+    const uint32_t delta = info.mclk_hz > target ? info.mclk_hz - target : target - info.mclk_hz;
+    if (delta > target / 10000) {
+        ESP_LOGE(TAG, "I2S MCLK error >100 ppm: %lu vs %lu Hz", (unsigned long)info.mclk_hz,
+                 (unsigned long)target);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    ESP_LOGI(TAG, "I2S MCLK=%lu Hz / %d", (unsigned long)info.mclk_hz, clock.mclk_multiple);
+
+    i2s_event_callbacks_t callbacks = {};
+    if (dop) callbacks.on_sent = fill_dop_idle;
+    ret = i2s_channel_register_event_callback(s_tx_chan, &callbacks, nullptr);
+    if (ret != ESP_OK) return ret;
+    ret = i2s_channel_enable(s_tx_chan);
+    if (ret != ESP_OK) return ret;
+    s_current_fmt = hw;
+    // Clear stale DoP markers or fill every DMA buffer before enabling the DAC.
+    if (dop || s_dop) {
+        const unsigned drain_ms = (DMA_COUNT * DMA_FRAMES * 1000) / hw.sample_rate + 2;
+        vTaskDelay(pdMS_TO_TICKS(drain_ms) + 1);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t reconfig(const audio_format_t *fmt, bool dop)
 {
     if (!fmt || !s_tx_chan) return ESP_ERR_INVALID_ARG;
     if (!pipeline_lock()) return ESP_ERR_TIMEOUT;
@@ -254,6 +308,11 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
     }
 
     const audio_format_t src = *fmt;
+    if (dop && (s_owner != AUDIO_OWNER_PLAYER || src.channels != 2 || src.bits_per_sample != 24 ||
+                (src.sample_rate != 176400 && src.sample_rate != 352800))) {
+        pipeline_unlock();
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     if (!src.sample_rate || (src.channels != 1 && src.channels != 2) ||
         (src.bits_per_sample != 16 && src.bits_per_sample != 24 && src.bits_per_sample != 32)) {
         pipeline_unlock();
@@ -262,7 +321,7 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
     audio_format_t hw = src;
     hw.channels = OUT_CHANNELS_FIXED;
     hw.bits_per_sample = OUT_BITS_FIXED;
-    if (!hw_rate_supported(src.sample_rate)) hw.sample_rate = OUT_RATE_FIXED;
+    if (!cs43131_rate_supported(src.sample_rate)) hw.sample_rate = OUT_RATE_FIXED;
     const bool need_conv = src.bits_per_sample == 16 || src.channels == 1 ||
                            src.sample_rate != hw.sample_rate;
 
@@ -286,22 +345,16 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
     }
     phase_set(PIPE_APPLY);
     esp_err_t ret = ESP_OK;
-    if (s_dac_rate != hw.sample_rate || s_controls_pending) {
+    const bool changed = s_dac_rate != hw.sample_rate || s_dop != dop || (dop && s_controls_pending);
+    if (changed || s_controls_pending) {
         auto bus = board_i2c_bus_get();
-        const bool rate_changed = s_dac_rate != hw.sample_rate;
         ret = bus ? cs43131_set_mute(bus, true) : ESP_ERR_INVALID_STATE;
         s_dac_rate = 0;
-        if (ret == ESP_OK && s_current_fmt.sample_rate != hw.sample_rate) {
-            if (s_current_fmt.sample_rate) ret = i2s_channel_disable(s_tx_chan);
-            if (ret == ESP_OK) {
-                s_current_fmt.sample_rate = 0;
-                i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(hw.sample_rate);
-                ret = i2s_channel_reconfig_std_clock(s_tx_chan, &clock);
-                if (ret == ESP_OK) ret = i2s_channel_enable(s_tx_chan);
-                if (ret == ESP_OK) s_current_fmt = hw;
-            }
+        if (ret == ESP_OK && changed) {
+            ret = set_output_clock(hw, dop);
+            if (ret == ESP_OK) ret = cs43131_start_playback(bus, hw.sample_rate, dop);
+            if (ret == ESP_OK) s_dop = dop;
         }
-        if (ret == ESP_OK && rate_changed) ret = cs43131_start_playback(bus, hw.sample_rate);
         if (ret == ESP_OK) ret = cs43131_set_volume(bus, active_controls().volume);
         if (ret == ESP_OK) ret = cs43131_set_mute(bus, active_controls().muted);
         if (ret == ESP_OK) {
@@ -316,7 +369,7 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
         s_src_pos = 0;
         s_prev[0] = s_prev[1] = 0;
         eq_recompute();
-        ESP_LOGI(TAG, "PCM %lu Hz/%u bit/%u ch -> I2S %lu Hz/32 bit",
+        ESP_LOGI(TAG, "%s %lu Hz/%u bit/%u ch -> I2S %lu Hz/32 bit", dop ? "DoP" : "PCM",
                  (unsigned long)src.sample_rate, src.bits_per_sample, src.channels,
                  (unsigned long)hw.sample_rate);
     } else {
@@ -325,6 +378,16 @@ esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
     phase_set(PIPE_HELD);
     pipeline_unlock();
     return ret;
+}
+
+esp_err_t audio_pipeline_reconfig(const audio_format_t *fmt)
+{
+    return reconfig(fmt, false);
+}
+
+esp_err_t audio_pipeline_reconfig_dop(const audio_format_t *fmt)
+{
+    return reconfig(fmt, true);
 }
 
 /* ---------------------------------------------------------------
@@ -396,7 +459,7 @@ static const void *eq_process(const void *data, size_t size_bytes, size_t *out_l
     *out_len = size_bytes;
     if (s_eq_preset == 0 || size_bytes == 0) return data;
     /* DoP(DSD over PCM) 流必须原样透传，任何 DSP 都会破坏 0x05/0xFA 标记 */
-    if (s_current_fmt.sample_rate == 176400) return data;
+    if (s_dop) return data;
 
     int bps = (s_current_fmt.bits_per_sample == 16) ? 2 : 4;
     size_t frames = size_bytes / (size_t)bps;

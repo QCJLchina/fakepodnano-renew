@@ -8,15 +8,14 @@
  *
  * 两条使用路径：
  *   cs43131_init()           开机一次性：硬件复位 + 探测地址 + 校验 DevId（不开耳放）
- *   cs43131_start_playback() 首次启动晶振、ASP 和耳放，切换采样率仅更新 ASP
+ *   cs43131_start_playback() 首次启动晶振、ASP 和耳放，按 PCM / DoP 切换 ASP 和数字通路
  *
  * 关键约束（都是实测结论，改动前务必理解）：
  *   1. I2C 控制字节必须是 0x00（8 位访问、地址不自增），不是 0x01
  *   2. 晶振偏置 CRYSTAL_SETTING = 0x06（板载 24.576MHz，7.5uA）
  *   3. 必须先开晶振并等到 INT_STATUS1 bit4=XTAL_READY，再切 SYS_CLOCKING=0x00；
  *      顺序颠倒会让 DAC 数字部分失去时钟、I2C 从机随即失联
- *   4. ASP 固定 32bit 槽：SAMPLE_BITS=0x04、CH1=0x07、CH2=0x0F、LCPR=0x3F；
- *      与 ESP32 I2S 的 32bit 槽必须一致，否则只有底噪没有声音
+ *   4. ASP 固定 32bit 槽，PCM 取 32 位，DoP 取高 24 位。
  *   5. PCM_PATH_CTL_1(0x090003)：静音 0xEF、解除 0xEC（软斜坡位在 0xE0 上，
  *      写 0x00/0x03 会破坏软斜坡配置）
  */
@@ -58,6 +57,13 @@ static const char *TAG = "CS43131";
 #define REG_ASP_CH2_LOCATION    0x050001
 #define REG_ASP_CH1_SIZE_EN     0x05000A
 #define REG_ASP_CH2_SIZE_EN     0x05000B
+#define REG_DSD_VOLUME_B        0x070000
+#define REG_DSD_VOLUME_A        0x070001
+#define REG_DSD_PATH_CTL_1      0x070002
+#define REG_DSD_PATH_CTL_2      0x070004
+#define REG_DSD_PATH_CTL_3      0x070006
+#define REG_DSD_STATUS          0x0F0004
+#define REG_DSD_MASK            0x0F0014
 #define REG_HP_OUTPUT_CONTROL   0x080000
 #define REG_POP_FREE_UP_2       0x080032
 #define REG_PCM_FILTER_OPTION   0x090000
@@ -78,7 +84,9 @@ static const char *TAG = "CS43131";
 #define HP_CLASS_H_NORMAL       0x1C
 #define HP_OUTPUT_NORMAL        0x00
 
-#define HP_PDN_DONE_WAIT_MS     100
+#define DSD_PATH_MUTED          0xAB
+#define DSD_PATH_UNMUTED        0xA8
+static bool s_dop = false;
 
 /* ---------------- 唯一 I2C 设备句柄 ---------------- */
 static i2c_master_dev_handle_t s_dev = NULL;
@@ -138,6 +146,8 @@ static bool rate_to_sprate(uint32_t sr, uint8_t *out)
         case 96000:  *out = 4; return true;
         case 176400: *out = 5; return true;
         case 192000: *out = 6; return true;
+        case 352800: *out = 7; return true;
+        case 384000: *out = 8; return true;
         default:     return false;
     }
 }
@@ -219,14 +229,14 @@ esp_err_t cs43131_init(i2c_master_bus_handle_t i2c_bus)
 /* ---------------------------------------------------------------
  * 播放链路：晶振 → 时钟 → ASP（幂等，可在采样率变化时重入）
  * --------------------------------------------------------------- */
-static esp_err_t start_clock_and_asp(uint32_t sample_rate)
+bool cs43131_rate_supported(uint32_t sample_rate)
 {
-    uint8_t sprate = 0;
-    if (!rate_to_sprate(sample_rate, &sprate)) {
-        ESP_LOGE(TAG, "采样率不在白名单：%lu Hz", (unsigned long)sample_rate);
-        return ESP_ERR_NOT_SUPPORTED;
-    }
+    uint8_t code;
+    return rate_to_sprate(sample_rate, &code);
+}
 
+static esp_err_t start_clock_and_asp()
+{
     /* XTAL_READY/XTAL_ERROR 是 sticky 状态：先读清，再解屏蔽 */
     uint8_t st = 0;
     read_reg(REG_INT_STATUS_1, &st);
@@ -268,8 +278,6 @@ static esp_err_t start_clock_and_asp(uint32_t sample_rate)
 
     /* ASP：固定 32bit 槽、从机模式 */
     const struct { uint32_t reg; uint8_t val; } cfg[] = {
-        { REG_ASP_SAMPLE_RATE,  sprate },
-        { REG_ASP_SAMPLE_BITS,  0x04   },
         { REG_ASP_N_LSB,        0x01   },
         { REG_ASP_N_MSB,        0x00   },
         { REG_ASP_M_LSB,        0x08   },
@@ -282,8 +290,6 @@ static esp_err_t start_clock_and_asp(uint32_t sample_rate)
         { REG_ASP_FRAME_CONFIG, 0x0A   },
         { REG_ASP_CH1_LOCATION, 0x00   },
         { REG_ASP_CH2_LOCATION, 0x00   },
-        { REG_ASP_CH1_SIZE_EN,  0x07   },
-        { REG_ASP_CH2_SIZE_EN,  0x0F   },
     };
     for (size_t i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++) {
         if (write_reg(cfg[i].reg, cfg[i].val) != ESP_OK) {
@@ -291,7 +297,6 @@ static esp_err_t start_clock_and_asp(uint32_t sample_rate)
             return ESP_FAIL;
         }
     }
-    ESP_LOGI(TAG, "ASP 就绪：%lu Hz / 32bit 槽 / 从机", (unsigned long)sample_rate);
     return ESP_OK;
 }
 
@@ -331,23 +336,74 @@ static esp_err_t power_up_headphone(void)
     return ESP_OK;
 }
 
-esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sample_rate)
+// CS43131 DS1155F2 §4.9: ASP carries DoP, the separate DSD pins stay powered down.
+static esp_err_t configure_dop(uint32_t rate)
+{
+    uint8_t status;
+    const uint8_t mode = rate == 352800 ? 0x56 : 0x52; // ASP, DSD_EN, speed, stuck detection
+    if (write_reg(REG_DSD_PATH_CTL_1, DSD_PATH_MUTED) != ESP_OK ||
+        write_reg(REG_DSD_PATH_CTL_3, 0x40) != ESP_OK || // HPF, independent DSD controls
+        read_reg(REG_DSD_STATUS, &status) != ESP_OK ||
+        write_reg(REG_DSD_MASK, 0xF8) != ESP_OK ||
+        write_reg(REG_DSD_PATH_CTL_2, mode) != ESP_OK ||
+        read_reg(REG_DSD_PATH_CTL_2, &status) != ESP_OK || status != mode) return ESP_FAIL;
+    return ESP_OK;
+}
+
+static esp_err_t wait_for_dop()
+{
+    uint8_t seen = 0;
+    for (int i = 0; i < 30; ++i) {
+        vTaskDelay(2);
+        uint8_t status;
+        if (read_reg(REG_DSD_STATUS, &status) != ESP_OK) return ESP_FAIL;
+        seen |= status;
+        // Sticky events can arrive separately. Confirm marker detection and decoder power.
+        if ((seen & 3) == 3) {
+            vTaskDelay(3);
+            if (read_reg(REG_DSD_STATUS, &status) != ESP_OK) return ESP_FAIL;
+            if (!(status & 4)) {
+                ESP_LOGI(TAG, "DoP locked: STATUS5=0x%02X, stable=0x%02X", seen, status);
+                return ESP_OK;
+            }
+        }
+    }
+    ESP_LOGE(TAG, "No stable DoP lock (STATUS5=0x%02X), staying muted", seen);
+    return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sample_rate, bool dop)
 {
     esp_err_t ret = cs43131_init(i2c_bus);
     if (ret != ESP_OK) return ret;
 
     static bool powered = false;
     static bool attempted = false;
-    uint8_t code = 0;
-    if (!rate_to_sprate(sample_rate, &code)) return ESP_ERR_NOT_SUPPORTED;
+    uint8_t code;
+    if (!rate_to_sprate(sample_rate, &code) ||
+        (dop && sample_rate != 176400 && sample_rate != 352800)) return ESP_ERR_NOT_SUPPORTED;
+
+    // Change serial word length with ASP disabled, leaving the headphone amp muted.
+    uint8_t power = 0;
     if (powered) {
-        ret = write_reg(REG_ASP_SAMPLE_RATE, code);
+        if (read_reg(REG_POWER_DOWN, &power) != ESP_OK ||
+            write_reg(REG_POWER_DOWN, power | 0x40) != ESP_OK ||
+            write_reg(REG_DSD_PATH_CTL_2, 0x02) != ESP_OK ||
+            write_reg(REG_DSD_MASK, 0xFF) != ESP_OK) ret = ESP_FAIL;
     } else {
         if (attempted && dac_hw_reset() != ESP_OK) return ESP_FAIL;
         attempted = true;
-        ret = start_clock_and_asp(sample_rate);
-        if (ret == ESP_OK) ret = power_up_headphone();
+        ret = start_clock_and_asp();
     }
+    if (ret == ESP_OK && (write_reg(REG_ASP_SAMPLE_RATE, code) != ESP_OK ||
+                          write_reg(REG_ASP_SAMPLE_BITS, dop ? 0x05 : 0x04) != ESP_OK ||
+                          write_reg(REG_ASP_CH1_SIZE_EN, dop ? 0x06 : 0x07) != ESP_OK ||
+                          write_reg(REG_ASP_CH2_SIZE_EN, dop ? 0x0E : 0x0F) != ESP_OK)) ret = ESP_FAIL;
+    if (ret == ESP_OK && dop) ret = configure_dop(sample_rate);
+    if (ret == ESP_OK) {
+        ret = powered ? write_reg(REG_POWER_DOWN, power & ~0x40) : power_up_headphone();
+    }
+    if (ret == ESP_OK && dop) ret = wait_for_dop();
     uint8_t actual = 0;
     if (ret == ESP_OK) ret = read_reg(REG_ASP_SAMPLE_RATE, &actual);
     if (ret == ESP_OK && actual != code) {
@@ -364,6 +420,7 @@ esp_err_t cs43131_start_playback(i2c_master_bus_handle_t i2c_bus, uint32_t sampl
         }
     }
     powered = ret == ESP_OK;
+    if (powered) s_dop = dop;
     return ret;
 }
 
@@ -377,8 +434,8 @@ esp_err_t cs43131_set_volume(i2c_master_bus_handle_t i2c_bus, uint8_t volume)
     if (volume > 100) volume = 100;
     /* 0..100 → 0..0xFF half-dB 衰减；0% 即 0xFF 完全静音 */
     uint8_t att = (uint8_t)((100 - volume) * 0xFF / 100);
-    esp_err_t ret = write_reg(REG_PCM_VOLUME_B, att);
-    if (ret == ESP_OK) ret = write_reg(REG_PCM_VOLUME_A, att);
+    esp_err_t ret = write_reg(s_dop ? REG_DSD_VOLUME_B : REG_PCM_VOLUME_B, att);
+    if (ret == ESP_OK) ret = write_reg(s_dop ? REG_DSD_VOLUME_A : REG_PCM_VOLUME_A, att);
     return ret;
 }
 
@@ -386,7 +443,7 @@ esp_err_t cs43131_set_mute(i2c_master_bus_handle_t i2c_bus, bool mute)
 {
     (void)i2c_bus;
     if (!s_dev) return ESP_ERR_INVALID_STATE;
-    /* 唯一允许写 PCM_PATH_CTL_1 的地方：软斜坡位必须保持，只切静音位 */
+    if (s_dop) return write_reg(REG_DSD_PATH_CTL_1, mute ? DSD_PATH_MUTED : DSD_PATH_UNMUTED);
     return write_reg(REG_PCM_PATH_CTL_1, mute ? PCM_PATH_MUTED : PCM_PATH_UNMUTED);
 }
 
