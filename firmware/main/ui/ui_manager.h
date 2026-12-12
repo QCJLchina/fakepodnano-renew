@@ -49,8 +49,11 @@ void ui_unlock(void);
  * @brief 触摸是否初始化成功（便于无串口时在界面上显示状态）
  */
 bool ui_touch_ok(void);
+bool ui_display_is_on(void);
+bool ui_display_wake(void);
+void ui_display_off(void);
 
-/* 背光亮度 0~100 */
+/* 背光亮度 10~100 */
 void ui_set_backlight_pct(int pct);
 int  ui_get_backlight_pct(void);
 

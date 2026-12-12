@@ -194,7 +194,7 @@ void ui_view_home_update(void)
     const char *state = st.state == PLAYER_STATE_PLAYING ? "正在播放" :
                         st.state == PLAYER_STATE_PAUSED ? "暂停" : "播放器";
     if (strcmp(lv_label_get_text(s_caption), state)) lv_label_set_text(s_caption, state);
-    static char previous[256];
+    static char previous[PLAYER_PATH_SIZE];
     if (!strcmp(path, previous)) return;
     snprintf(previous, sizeof(previous), "%s", path);
     lv_obj_set_style_text_font(s_lbl_now, idle ? UI_FONT_LG : UI_FONT_CJK_M, 0);

@@ -14,6 +14,8 @@
 #define UI_FONT_CJK_16 1
 #endif
 
+LV_FONT_DECLARE(ui_font_fallback_16);
+
 #if UI_FONT_CJK_16
 
 /*-----------------
@@ -14227,7 +14229,7 @@ lv_font_t ui_font_cjk_16 = {
 #endif
     .dsc = &font_dsc,          /*The custom font data. Will be accessed by `get_glyph_bitmap/dsc` */
 #if LV_VERSION_CHECK(8, 2, 0) || LVGL_VERSION_MAJOR >= 9
-    .fallback = NULL,
+    .fallback = &ui_font_fallback_16,
 #endif
     .user_data = NULL,
 };

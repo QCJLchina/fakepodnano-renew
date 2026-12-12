@@ -103,7 +103,18 @@ extern "C" struct dirent *readdir(DIR *dirp)
 {
     sim_dir *sd = (sim_dir *)dirp;
     if (!sd || !sd->dir) return nullptr;
-    if (sd->index >= sd->dir->count) return nullptr;
+    if (sd->index >= sd->dir->count) {
+        if (!getenv("SIM_INPUT_TEST") || sd->dir != kDirs) return nullptr;
+        const int position = sd->index - sd->dir->count;
+        if (position >= 350) return nullptr;
+        // Deliberately interleave pages and omit zero padding.
+        const int number = (position * 137) % 350 + 1;
+        ++sd->index;
+        sd->ent.d_type = DT_REG;
+        snprintf(sd->ent.d_name, sizeof(sd->ent.d_name),
+                 "Track %d - 測試完整曲名和長按預覽 - 现场录音特别加长版.flac", number);
+        return &sd->ent;
+    }
 
     const FsEntry *e = &sd->dir->entries[sd->index++];
     memset(&sd->ent, 0, sizeof(sd->ent));

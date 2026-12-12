@@ -11,6 +11,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#define DT_DIR 4
+#define DT_REG 8
 
 #ifdef __cplusplus
 extern "C" {

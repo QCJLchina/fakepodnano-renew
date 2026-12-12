@@ -3,6 +3,7 @@
  */
 
 #include "album_art.h"
+#include "player_service.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@ static uint8_t *s_encoded = NULL;
 static size_t s_encoded_len = 0;
 static lv_color_t *s_pixels = NULL;     /* 解码后的像素（PSRAM） */
 static lv_img_dsc_t s_dsc;              /* 返回给 LVGL 的描述符 */
-static char s_path[256] = {0};
+static char s_path[PLAYER_PATH_SIZE] = {0};
 static bool s_valid = false;
 
 /* ---------------------------------------------------------------

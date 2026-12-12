@@ -10,10 +10,7 @@
 - 环境（本机实测可用）：ESP-IDF v5.5.5（`E:\espressif\esp-idf`）、工具链 `C:\Users\MAXSUN\.espressif`（`idf5.5_py3.14_env`）
 - 编译命令：先 `. E:\espressif\esp-idf\export.ps1`，再 `idf.py -B build build`
 - 必须设置 `IDF_CCACHE_ENABLE=0`（中文用户名下 ccache 会失败）、`IDF_SKIP_CHECK_SUBMODULES=1`（micro-ecc 子模块拉不下来）
-- ⚠️ **两个 LVGL 选项必须保持开启**：`CONFIG_LV_FONT_FMT_TXT_LARGE=y`、`CONFIG_LV_USE_FONT_COMPRESSED=y`。
-  16px/20px 中文字库是 RLE 压缩位图（`font_dsc.bitmap_format = 1`）、位图索引超过 1MB；
-  缺 LARGE 编译直接 `#error`，缺 FONT_COMPRESSED 则**编译通过但屏幕上一个中文都不显示**（LVGL 打印
-  "Compressed fonts is used but LV_USE_FONT_COMPRESSED is not enabled" 后返回 NULL）。
+- 16px/20px 界面字体为未压缩 4 bpp 子集。缺字时由 `ui_font_fallback.c` 直接索引固件内的 `cjk_bitmap.bin`，两个字号共享 936,960 字节，不依赖 TF 卡。
 - 烧录（USB-Serial/JTAG，端口号以设备管理器为准；本机当前是 COM4）：
   ```
   python -m esptool --chip esp32s3 -p COM4 -b 460800 --before default_reset --after hard_reset \
@@ -30,7 +27,8 @@
 | 模块 | 状态 | 关键实现位置 |
 |---|---|---|
 | 主页 2x2 宫格（按设计稿重写） | ✅ | `ui/ui_theme.cpp`、`ui/ui_view_home.cpp`（205x183渐变大卡片+44x44渐变图标底板+状态栏） |
-| 音乐目录页（按设计稿重写） | ✅ | `ui/ui_view_files.cpp`（导航头+面包屑+34x34圆角图标位+圆角卡片行） |
+| 音乐目录页 | ✅ | `ui/ui_view_files.cpp` 分批读取当前目录，PSRAM 每页缓存 100 项，7 行复用，支持翻页和长按预览文件名。切歌按当前目录扫描，无 200 首上限。 |
+| 曲目排序 | ✅ | `services/music_order.cpp` 统一曲库、切歌和开机选曲。翻页时以末项或首项为边界，扫描全目录，按排序保留相邻 100 项。使用 `node design_ref/gen_pinyin_order.cjs` 生成内置拼音字序表，覆盖 U+3400–9FFF，占 55,296 字节。 |
 | 播放器页面（按设计稿重写） | ✅ | `ui/ui_view_player.cpp`（桌面药丸+格式徽标+黑胶唱盘/封面+进度条+58/72/58大三键+音量HUD） |
 | 系统设置页（按设计稿重写） | ✅ | `ui/ui_view_settings.cpp`（7张高质感卡片+6档亮度/EQ/自动息屏/IMU+独立关于本设备页） |
 | USB 模式选择页（按设计稿重写）| ✅ | `ui/ui_view_usbmode.cpp`（两张大卡片：USB DAC / U盘模式） |
@@ -38,7 +36,7 @@
 | UI 设计令牌与通用控件 | ✅ | `ui/ui_theme.h`、`ui/ui_theme.cpp`（设计真源原型颜色/尺寸/排版，禁手写魔数） |
 | UI 原生 Material 图标资产 | ✅ | `ui/ui_icons.c`、`ui/ui_icons.h`（由 prototype SVG 导出的 RGB565+Alpha 精准位图） |
 | 宿主端 LVGL 8.4 渲染器 | ✅ | `sim/`（MSVC+Ninja+全量 CJK 字体，可即时生成 460x460 各视图真实渲染） |
-| 全量 CJK 高质量中文字库 | ✅ | `ui/fonts/ui_font_cjk_16.c`、`ui_font_cjk_20.c`（DengXian 16 常规+20 粗体，解决缺字方块） |
+| 中文界面字体 | ✅ | 等线 16 常规和 20 粗体，后备点阵覆盖 U+3000–9FFF、U+F900–FAFF、U+FF01–FF60 |
 | PCM 原采样率输出，最高 384 kHz / 32 位 | ✅ | `audio/audio_pipeline.cpp` 与 `cs43131_rate_supported` |
 | 上一曲/下一曲（目录内循环） | ✅ | `services/player_service.cpp`（`player_next/prev`） |
 | 播放器三键 | ✅ | `ui/ui_view_player.cpp` |
@@ -53,7 +51,6 @@
 | BLE OTA (0xFFF0/1/2/3) | ✅ | `services/ble_time_sync.cpp` |
 | MSC U盘模式 | ✅ 独立固件变体（已编译、启动路径已验证） | `components/usb_msc_dev`（Kconfig `FAKEPOD_USB_MSC_MODE`） |
 | 桌面「USB 模式」选择页（DAC / U盘） | ✅ | `ui/ui_view_usbmode.cpp` |
-| 中/日/韩文界面字体 | ✅ | `ui/fonts/ui_font_cjk_16.c`、`ui_font_cjk_20.c`（20px 全 GB2312） |
 | UTF-8 文件名 | ✅ | `sdkconfig`: `CONFIG_FATFS_API_ENCODING_UTF_8=y` |
 | exFAT 支持 | ✅ | 本地 `components/fatfs` 覆盖，`FF_FS_EXFAT=1` |
 
@@ -62,13 +59,13 @@
 ## 三、使用说明
 
 ### 物理按键
-- **功能键 GPIO48**：单击=播放/暂停；双击=下一曲；长按(>1.5s)=打开 USB DAC 页（启动声卡）
-- **电源键 GPIO0**：短按=息屏/亮屏；长按(>2.5s)=关机（deep sleep，再按电源键开机）
+- **上键 GPIO48** 单击加音量，双击下一曲，长按至少 1.5 秒松开启动 USB DAC。
+- **下键 GPIO0** 单击减音量，双击熄屏，长按至少 2.5 秒松开进入深度睡眠，再按下键开机。
 
 ### 触摸手势（播放页）
-- 上下滑 = 音量 ±5%（右上角弹「音量 xx%」）
-- 左右滑 = 上一曲/下一曲
-- 播放页三个按钮：‹ / 播放暂停 / ›；左下 `−` 右下 `+` 调音量
+- 仅在封面及左右留白区域内识别滑动，越界取消。进度条横向拖动只定位，按钮上明显滑动取消点击。
+- 上滑加音量，下滑减音量，每次 5 个百分点，显示当前音量。
+- 左滑下一曲，右滑上一曲。
 
 ### IMU 手势（设置右上角可开关）
 - 左右倾 = 切歌，上下倾 = 音量，双击(敲击) = 播放/暂停；仅播放页生效
@@ -77,7 +74,7 @@
 
 ### 系统设置
 - 屏幕亮度 6 档（真实写 CO5300 亮度寄存器）
-- 自动息屏（30秒/1分钟/3分钟/从不），息屏后触摸点亮
+- 自动熄屏默认 30 秒，可选 1 分钟、3 分钟或常亮。亮度与熄屏时间存入 NVS。熄屏时音乐继续，暂停刷屏和体感控制，首次触摸或按键仅唤醒。
 - 均衡器：关闭/流行/摇滚/古典/人声
 - 关于本设备
 

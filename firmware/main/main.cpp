@@ -137,7 +137,7 @@ extern "C" void app_main(void)
     /* 7. 挂载 TF 卡并播放根目录第一首 wav/flac/mp3/aac。USB 正在占用 I2S 时会拒绝。 */
     err = sd_library_mount();
     if (err == ESP_OK) {
-        char track[256];
+        char track[PLAYER_PATH_SIZE];
         if (sd_library_first_track(track, sizeof(track)) == ESP_OK) {
             player_play(track);
         } else {

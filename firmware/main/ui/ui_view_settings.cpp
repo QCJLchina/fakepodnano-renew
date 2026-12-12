@@ -394,9 +394,10 @@ lv_obj_t* ui_view_settings_create(void)
 
     /* ③ 自动息屏时间（4 档） */
     {
-        lv_obj_t *c = card_begin(col, 90);
-        s_val_auto = card_header(c, "自动息屏时间");
+        lv_obj_t *c = card_begin(col, 114);
+        s_val_auto = card_header(c, "自动熄屏");
         build_pill_row(c, kAutoOffText, 4, auto_click_cb, s_btn_auto);
+        note_line(c, "双击下键熄屏，轻触或按键唤醒，音乐继续播放", 82);
     }
 
     /* ④ 手势感应 IMU（开 / 关 + 一行说明） */

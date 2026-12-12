@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
-#include <ctype.h>
+#include "music_order.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "driver/sdmmc_host.h"
@@ -17,24 +17,6 @@
 static const char *TAG = "SD_LIB";
 static const char *MOUNT = "/sdcard";
 static bool s_mounted = false;
-
-static bool ends_with(const char *name, const char *suffix)
-{
-    size_t n = strlen(name);
-    size_t s = strlen(suffix);
-    if (n < s) return false;
-    for (size_t i = 0; i < s; i++) {
-        if (tolower((unsigned char)name[n - s + i]) != suffix[i]) return false;
-    }
-    return true;
-}
-
-static bool playable(const char *name)
-{
-    return ends_with(name, ".wav") || ends_with(name, ".flac") ||
-           ends_with(name, ".mp3") || ends_with(name, ".aac") || ends_with(name, ".m4a") ||
-           ends_with(name, ".dsf") || ends_with(name, ".dsd");
-}
 
 esp_err_t sd_library_mount(void)
 {
@@ -81,14 +63,14 @@ esp_err_t sd_library_first_track(char *out_path, size_t out_len)
     esp_err_t ret = ESP_ERR_NOT_FOUND;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
-        if (!playable(ent->d_name)) continue;
-        int n = snprintf(out_path, out_len, "%s/%s", MOUNT, ent->d_name);
-        if (n > 0 && (size_t)n < out_len) {
-            ESP_LOGI(TAG, "选中曲目: %s", out_path);
-            ret = ESP_OK;
-        }
-        break;
+        if (ent->d_type == DT_DIR || !music_playable(ent->d_name)) continue;
+        size_t prefix = strlen(MOUNT) + 1;
+        if (prefix + strlen(ent->d_name) >= out_len) continue;
+        if (ret == ESP_OK && music_compare_names(ent->d_name, out_path + prefix) >= 0) continue;
+        snprintf(out_path, out_len, "%s/%s", MOUNT, ent->d_name);
+        ret = ESP_OK;
     }
     closedir(dir);
+    if (ret == ESP_OK) ESP_LOGI(TAG, "选中曲目: %s", out_path);
     return ret;
 }

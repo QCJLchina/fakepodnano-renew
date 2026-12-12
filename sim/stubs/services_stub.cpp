@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <windows.h>
 
 /* -------------------------------------------------------------- env overrides */
 static bool env_flag(const char *name, bool def)
@@ -38,6 +39,8 @@ static player_state_t s_state = PLAYER_STATE_PLAYING;
 static bool s_state_init = false;
 static uint8_t s_player_volume = SIM_VOLUME_PCT;
 static play_mode_t s_play_mode = PLAY_MODE_REPEAT_ALL;
+int sim_next_count, sim_prev_count, sim_seek_count;
+char sim_played_path[PLAYER_PATH_SIZE];
 
 extern "C" void player_set_play_mode(play_mode_t mode) { s_play_mode = mode; }
 extern "C" play_mode_t player_get_play_mode(void) { return s_play_mode; }
@@ -60,7 +63,7 @@ extern "C" esp_err_t player_service_init(void) { init_player_state(); return ESP
 
 extern "C" esp_err_t player_play(const char *filepath)
 {
-    (void)filepath;
+    snprintf(sim_played_path, sizeof(sim_played_path), "%s", filepath);
     init_player_state();
     s_state = PLAYER_STATE_PLAYING;
     return ESP_OK;
@@ -69,9 +72,9 @@ extern "C" esp_err_t player_play(const char *filepath)
 extern "C" esp_err_t player_pause(void)  { s_state = PLAYER_STATE_PAUSED;  return ESP_OK; }
 extern "C" esp_err_t player_resume(void) { s_state = PLAYER_STATE_PLAYING; return ESP_OK; }
 extern "C" esp_err_t player_stop(void)   { s_state = PLAYER_STATE_STOPPED; return ESP_OK; }
-extern "C" esp_err_t player_next(void)   { return ESP_OK; }
-extern "C" esp_err_t player_prev(void)   { return ESP_OK; }
-extern "C" esp_err_t player_seek(uint32_t sec) { (void)sec; return ESP_OK; }
+extern "C" esp_err_t player_next(void)   { ++sim_next_count; return ESP_OK; }
+extern "C" esp_err_t player_prev(void)   { ++sim_prev_count; return ESP_OK; }
+extern "C" esp_err_t player_seek(uint32_t sec) { (void)sec; ++sim_seek_count; return ESP_OK; }
 
 extern "C" esp_err_t player_set_volume(uint8_t vol)
 {
@@ -90,8 +93,12 @@ extern "C" void player_get_status(player_status_t *out)
         out->volume = s_player_volume;
         return;
     }
-    const char *track = getenv("SIM_AUDIO_PATH");
-    snprintf(out->current_path, sizeof(out->current_path), "%s", track && *track ? track : SIM_TRACK_PATH);
+    // The narrow Windows environment uses the system code page, LVGL expects UTF-8.
+    const wchar_t *track = _wgetenv(L"SIM_AUDIO_PATH");
+    if (!track || !*track || !WideCharToMultiByte(CP_UTF8, 0, track, -1, out->current_path,
+                                                 sizeof(out->current_path), nullptr, nullptr)) {
+        snprintf(out->current_path, sizeof(out->current_path), "%s", SIM_TRACK_PATH);
+    }
 
     out->track_info.type = DECODER_TYPE_FLAC;
     out->track_info.fmt.sample_rate = (uint32_t)SIM_TRACK_KHZ * 1000u;

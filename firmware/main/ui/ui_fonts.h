@@ -1,8 +1,6 @@
 /**
- * 自定义中文字体声明（中文 + 日文假名/汉字 + 韩文谚文）
- * 由 lv_font_conv 生成：
- *   ui_font_cjk_20.c : 20px，ASCII + 界面用到的中文
- *   ui_font_cjk_16.c : 16px，ASCII + GB2312 中文 + 假名 + 全谚文
+ * 两种字号优先使用界面子集，缺字时共享 16×16 点阵。
+ * 后备覆盖 U+3000–9FFF、U+F900–FAFF、U+FF01–FF60。
  */
 
 #pragma once

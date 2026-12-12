@@ -18,6 +18,8 @@
 #include "esp_lcd_touch_cst820.h"
 
 #include <stdio.h>
+#include <atomic>
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -50,9 +52,39 @@ static ui_view_type_t s_current_view = UI_VIEW_HOME;
 
 /* 背光 / 自动息屏状态 */
 static int s_bright_pct = 100;
-static int s_auto_off_sec = 0;
+static int s_auto_off_sec = 30;
 static int64_t s_last_activity_us = 0;
-static bool s_disp_on = true;
+static std::atomic<bool> s_disp_on{true};
+static bool s_wait_release = false;
+static bool s_touch_down = false;
+static lv_indev_t *s_pointer = nullptr;
+
+static bool valid_timeout(int sec)
+{
+    return sec == 0 || sec == 30 || sec == 60 || sec == 180;
+}
+
+static void load_display_settings()
+{
+    nvs_handle_t handle;
+    if (nvs_open("display", NVS_READONLY, &handle) != ESP_OK) return;
+    uint8_t value;
+    if (nvs_get_u8(handle, "timeout", &value) == ESP_OK && valid_timeout(value)) s_auto_off_sec = value;
+    if (nvs_get_u8(handle, "brightness", &value) == ESP_OK && value >= 10 && value <= 100) s_bright_pct = value;
+    nvs_close(handle);
+}
+
+static void save_display_setting(const char *key, uint8_t value)
+{
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("display", NVS_READWRITE, &handle);
+    if (result == ESP_OK) {
+        result = nvs_set_u8(handle, key, value);
+        if (result == ESP_OK) result = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (result != ESP_OK) ESP_LOGW(TAG, "Display setting %s: %s", key, esp_err_to_name(result));
+}
 
 /* ---------------------------------------------------------------
  * 线程安全保护
@@ -78,12 +110,12 @@ bool ui_touch_ok(void)
 
 void ui_set_backlight_pct(int pct)
 {
-    if (pct < 0) pct = 0;
+    if (pct < 10) pct = 10;
     if (pct > 100) pct = 100;
+    if (pct == s_bright_pct) return;
+    if (s_disp_on && lcd_set_brightness(s_panel_handle, (uint8_t)(pct * 255 / 100)) != ESP_OK) return;
     s_bright_pct = pct;
-    if (s_panel_handle) {
-        lcd_set_brightness(s_panel_handle, (uint8_t)(pct * 255 / 100));
-    }
+    save_display_setting("brightness", pct);
 }
 
 int ui_get_backlight_pct(void)
@@ -93,13 +125,47 @@ int ui_get_backlight_pct(void)
 
 void ui_set_auto_off_sec(int sec)
 {
+    if (!valid_timeout(sec) || sec == s_auto_off_sec) return;
     s_auto_off_sec = sec;
     s_last_activity_us = esp_timer_get_time();
+    save_display_setting("timeout", sec);
 }
 
 int ui_get_auto_off_sec(void)
 {
     return s_auto_off_sec;
+}
+
+bool ui_display_is_on(void)
+{
+    return s_disp_on.load();
+}
+
+bool ui_display_wake(void)
+{
+    s_last_activity_us = esp_timer_get_time();
+    if (s_disp_on) return false;
+    if (esp_lcd_panel_disp_on_off(s_panel_handle, true) != ESP_OK) return true;
+    s_disp_on = true;
+    lcd_set_brightness(s_panel_handle, (uint8_t)(s_bright_pct * 255 / 100));
+    s_wait_release = true;
+    lv_obj_invalidate(lv_scr_act());
+    ESP_LOGI(TAG, "Display on, brightness=%d%%", s_bright_pct);
+    return true;
+}
+
+void ui_display_off(void)
+{
+    if (!s_disp_on || !s_panel_handle) return;
+    if (lcd_wait_bitmap(LCD_FLUSH_TIMEOUT_MS) != ESP_OK ||
+        esp_lcd_panel_disp_on_off(s_panel_handle, false) != ESP_OK) {
+        ESP_LOGW(TAG, "Display off failed");
+        return;
+    }
+    s_disp_on = false;
+    s_wait_release = s_touch_down;
+    if (s_pointer) lv_indev_reset(s_pointer, nullptr);
+    ESP_LOGI(TAG, "Display off, flush=%u", (unsigned)s_flush_cnt);
 }
 
 ui_view_type_t ui_get_current_view(void)
@@ -158,38 +224,22 @@ static void lvgl_rounder_cb(lv_disp_drv_t *disp_drv, lv_area_t *area)
     area->y2 = ((area->y2 >> 1) << 1) + 1;
 }
 
+static bool read_touch(uint16_t *x, uint16_t *y)
+{
+    if (!s_touch_handle || esp_lcd_touch_read_data(s_touch_handle) != ESP_OK) return false;
+    uint8_t count = 0;
+    s_touch_down = esp_lcd_touch_get_coordinates(s_touch_handle, x, y, NULL, &count, 1) && count;
+    if (!s_touch_down) s_wait_release = false;
+    return s_touch_down && !s_wait_release;
+}
+
 static void lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
-    if (!s_touch_handle) {
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-
-    uint16_t x[1] = {0};
-    uint16_t y[1] = {0};
-    uint8_t count = 0;
-
-    esp_lcd_touch_read_data(s_touch_handle);
-    bool pressed = esp_lcd_touch_get_coordinates(s_touch_handle, x, y, NULL, &count, 1);
-
-    /* 息屏状态下触摸只负责点亮屏幕，不触发点击 */
-    if (!s_disp_on) {
-        if (pressed) {
-            if (s_panel_handle) {
-                esp_lcd_panel_disp_on_off(s_panel_handle, true);
-                lcd_set_brightness(s_panel_handle, (uint8_t)(s_bright_pct * 255 / 100));
-            }
-            s_disp_on = true;
-            s_last_activity_us = esp_timer_get_time();
-        }
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-
-    if (pressed && count > 0) {
+    uint16_t touch_x, touch_y;
+    if (read_touch(&touch_x, &touch_y)) {
         s_last_activity_us = esp_timer_get_time();
-        data->point.x = x[0];
-        data->point.y = y[0];
+        data->point.x = touch_x;
+        data->point.y = touch_y;
         data->state = LV_INDEV_STATE_PRESSED;
     } else {
         data->state = LV_INDEV_STATE_RELEASED;
@@ -213,7 +263,13 @@ static void lvgl_task(void *arg)
     while (1) {
         uint32_t delay_ms = 10;
         if (ui_lock(100)) {
-            delay_ms = lv_timer_handler();
+            if (!s_disp_on) {
+                uint16_t touch_x, touch_y;
+                if (read_touch(&touch_x, &touch_y)) ui_display_wake();
+                last_update_us = 0;
+            }
+            if (s_disp_on) delay_ms = lv_timer_handler();
+            else delay_ms = 30;
 
             /* UI 存活心跳：区分「UI 线程卡死」和「只是慢」 */
             int64_t now_us = esp_timer_get_time();
@@ -226,7 +282,7 @@ static void lvgl_task(void *arg)
             }
 
             /* 每 200ms 刷新当前前台页面的状态数据 */
-            if (now_us - last_update_us >= 200000) {
+            if (s_disp_on && now_us - last_update_us >= 200000) {
                 last_update_us = now_us;
                 if (s_current_view == UI_VIEW_HOME) {
                     ui_view_home_update();
@@ -245,10 +301,7 @@ static void lvgl_task(void *arg)
                 /* 自动息屏：超时后关闭显示，触摸点亮 */
                 if (s_auto_off_sec > 0 && s_disp_on &&
                     (esp_timer_get_time() - s_last_activity_us) > (int64_t)s_auto_off_sec * 1000000LL) {
-                    if (s_panel_handle) {
-                        esp_lcd_panel_disp_on_off(s_panel_handle, false);
-                    }
-                    s_disp_on = false;
+                    ui_display_off();
                 }
             }
 
@@ -318,6 +371,8 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     ESP_LOGI(TAG, "正在初始化 UI 管理器与 LVGL 8.4...");
 
     s_panel_handle = panel;
+    load_display_settings();
+    lcd_set_brightness(panel, (uint8_t)(s_bright_pct * 255 / 100));
     s_lvgl_mux = xSemaphoreCreateMutex();
 
     /* 1. 初始化 LVGL 库 */
@@ -394,7 +449,8 @@ esp_err_t ui_manager_init(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_
     indev_drv.type = LV_INDEV_TYPE_POINTER;
     indev_drv.disp = disp;
     indev_drv.read_cb = lvgl_touch_cb;
-    if (!lv_indev_drv_register(&indev_drv)) return ESP_ERR_NO_MEM;
+    s_pointer = lv_indev_drv_register(&indev_drv);
+    if (!s_pointer) return ESP_ERR_NO_MEM;
     lv_timer_set_period(indev_drv.read_timer, 10);
 
     /* 5. 创建 2ms 高精度心跳定时器 */
